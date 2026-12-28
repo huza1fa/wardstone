@@ -58,5 +58,7 @@ jobs:
         run: node --test internal/api/web_app_test.js
       - name: Build binaries
         run: go build ./cmd/wardstone ./cmd/wardstone-tui ./cmd/wardstone-eval
+      - name: Build container image
+        run: docker build .
       - name: Offline evaluation baseline
         run: go run ./cmd/wardstone-eval --cases evaluations/pilot.json

@@ -12,22 +12,19 @@ docker compose up -d postgres
 ```
 
 The Compose service applies SQL files in `migrations/` when creating a fresh
-volume. To apply a new migration to an existing development volume, run it
-explicitly, for example:
+volume. To upgrade an existing one, back it up and run:
 
 ```sh
-docker compose exec -T postgres psql -U wardstone_admin -d wardstone \
-  < migrations/000010_delivery_recovery.sql
+go run ./cmd/wardstone migrate
 ```
 
-Existing schema-10 installations also need migrations 11 and 12; see the
-[upgrade notes](release-2026-10-19.md).
+The command applies only missing versions, in order, using
+`WARDSTONE_MIGRATION_DATABASE_URL` or, if that is empty, `WARDSTONE_DATABASE_URL`.
+It needs the database owner and refuses an incomplete or newer history. The
+service itself never changes the schema.
 
-Never reapply a migration whose version already appears in
-`schema_migrations`.
-
-The current runtime requires schema version 12. Apply any missing migrations in
-numeric order. Migration 7 preserves old cases without inventing provenance;
+The current runtime requires schema version 13; see the
+[upgrade notes](release-2026-12-28.md). Migration 7 preserves old cases without inventing provenance;
 new dispatches record their original routing decision. Migration 8 adds evidence
 collector capability provenance, a newest-first case/capability index, and an
 immutable completion-time `work_package`. Existing evidence keeps an empty
@@ -37,7 +34,50 @@ delivery rows retain no review and are excluded from the REVIEW dispatcher. Migr
 10 distinguishes failed, uncertain, and superseded deliveries and adds recovery
 revisions and comment-correlation requirements. Old `DEAD` rows become uncertain
 unless their recorded error identifies a superseded draft. Original errors and
-reviews remain intact.
+reviews remain intact. Migration 13 adds workflow runs and steps.
+
+For regular use, connect the service as the restricted role created by
+`scripts/runtime-role.sql`. It cannot change the schema, or rewrite evidence,
+messages, proposals, and audit events.
+
+## Run in containers
+
+Set `WARDSTONE_RUNTIME_PASSWORD` in `.env` (letters and digits only), then:
+
+```sh
+docker compose --profile app up -d --build
+```
+
+This starts PostgreSQL, upgrades the schema, refreshes the restricted role, and
+starts Wardstone on `127.0.0.1:8080` as a non-root user. `./examples` is mounted
+read-only, so `WARDSTONE_CONFIG_FILE=examples/...` works unchanged; mount your own
+directory if your policy lives elsewhere. Unlike a local run, Compose does read
+`.env`, and the service does not receive the owner password.
+
+Two limits apply inside the container:
+
+- PDF evidence needs unprivileged user namespaces, which Docker's default security
+  profile blocks. PDFs then become a recorded evidence gap; Markdown, text, and web
+  sources work. Allow user namespaces only if you accept the wider kernel exposure.
+- A model endpoint must use HTTPS unless it is on loopback. Loopback inside the
+  container is not your host, so run Wardstone on the host to use a local Ollama.
+
+## Google access
+
+Create a service account, grant it domain-wide delegation for these read-only
+scopes, and name an administrator it acts as:
+
+```text
+https://www.googleapis.com/auth/admin.directory.user.readonly
+https://www.googleapis.com/auth/admin.directory.group.readonly
+https://www.googleapis.com/auth/admin.directory.group.member.readonly
+```
+
+Set `WARDSTONE_GOOGLE_CREDENTIALS_FILE` to the key file and
+`WARDSTONE_GOOGLE_ADMIN_SUBJECT` to that administrator. Tokens are requested when
+needed and renewed before they expire. Keep the key outside the repository. For a
+short test, `WARDSTONE_GOOGLE_ACCESS_TOKEN` accepts a fixed token instead; it
+stops working after about an hour. Setting both is rejected.
 
 ## Google identity test tenant
 
@@ -404,8 +444,8 @@ freshness rules.
 ## Jira ticket routing metadata
 
 Jira Automation should send a small, flattened routing subset with each ticket.
-Wardstone evaluates configured `routing.rules` against `issue_type`,
-`request_type`, `components`, `labels`, and selected `fields` before it makes
+Wardstone evaluates configured [workflows](workflows.md), then `routing.rules`,
+against `project` (the Jira project key), `issue_type`, `request_type`, `components`, `labels`, and selected `fields` before it makes
 an intent-classification model call. The fields map is intentionally an
 allowlisted automation output, not a raw Jira issue payload.
 
@@ -422,6 +462,7 @@ selector, the rule can match the metadata supplied by any connector.
   "summary": "Review Acme's security posture",
   "description": "Procurement needs a recommendation.",
   "reporter_email": "operator@example.com",
+  "project": "HELP",
   "issue_type": "Service Request",
   "labels": ["vendor"],
   "fields": {"Review type": ["Security"]}
@@ -495,7 +536,11 @@ Content-Type: application/json
 ```
 
 `comment_id` must be stable: repeating the same reply is safe and returns the
-existing investigation without creating another resume job. Operators can read
+existing investigation without creating another resume job. A reply is never
+dropped because of timing: during a run, the run repeats with it; after completion,
+it opens a linked follow-up attempt, or waits for the next step of an open
+workflow; after a failure or cancellation, it is kept for the retry. A case at its
+100-attempt limit returns 409. Operators can read
 the immutable conversation through
 `GET /v1/investigations/{id}/messages` with `WARDSTONE_OPERATOR_TOKEN`.
 
@@ -703,8 +748,7 @@ and a score only when complete. `vendor.risk_scored` is a SYSTEM audit event
 committed with report completion. Historical model-assigned ratings remain
 readable and are labelled as legacy; changing the rubric never rewrites them.
 Vendor scoring itself needs no additional schema migration. The current runtime
-requires schema 12 for operator cases and the synthetic execution pilot; see the
-[upgrade notes](release-2026-10-19.md).
+requires schema 13; see the [upgrade notes](release-2026-12-28.md).
 
 The console distinguishes model-interpreted criteria, vendor claims, and gaps.
 The runtime labels findings citing vendor claims accordingly. Bounded wording

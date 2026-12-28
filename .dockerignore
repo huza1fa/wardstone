@@ -1,0 +1,9 @@
+# Only what the Go build needs. Local secrets must never enter an image layer.
+*
+!go.mod
+!go.sum
+!cmd
+!internal
+!migrations
+**/.env*
+**/*.pem

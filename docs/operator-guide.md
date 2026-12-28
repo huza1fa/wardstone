@@ -73,14 +73,23 @@ attempt to inspect its original report, evidence, conversation, and audit trail.
 - Cancellation cannot undo a Jira request that was already claimed/sent. Its
   outcome remains recorded; an expired ambiguous send still needs Jira recovery.
 - **Retry as a new attempt** works for a failed/cancelled leaf attempt. It collects
-  fresh evidence and uses current configuration. It does not reuse old evidence,
-  conversations, approvals, or reviewed drafts. The old attempt stays intact.
+  fresh evidence and uses current configuration. It continues the requester
+  conversation, but does not reuse old evidence, approvals, or reviewed drafts. The
+  old attempt stays intact.
 - Repeated requests use a stable request ID. Retry unchanged input after a lost
   response; changing input is a new command. Concurrent retry requests create at
   most one child. A case is bounded to 100 attempts.
 - After three exhausted worker claims, an abandoned active attempt becomes FAILED
   with `worker_recovery_limit`. Investigate the underlying failure, then retry it.
   Completed/waiting results survive a crash before job acknowledgement.
+- A model outage is retried automatically, up to three claims, before the attempt
+  fails. A case that reaches its question or handoff limit completes with an
+  escalation report that says what is still missing.
+- A requester reply to a completed case opens a linked follow-up attempt. Replies to
+  failed or cancelled cases are kept and used when you retry.
+
+Cases that follow a process you defined also appear under **Workflows**. See the
+[workflow guide](workflows.md) for decisions, tasks, and failed steps.
 
 The list and overview retain historical attempts and failures; a successful retry
 preserves its predecessor's failed status rather than rewriting it.
