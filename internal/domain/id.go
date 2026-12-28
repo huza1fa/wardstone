@@ -20,6 +20,7 @@ type ConnectorName string
 type CapabilityName string
 type ModelProviderName string
 type SpecialistName string
+type WorkflowRunID string
 
 func NewTicketID() TicketID               { return TicketID(newID("tkt")) }
 func NewInvestigationID() InvestigationID { return InvestigationID(newID("inv")) }
@@ -31,6 +32,7 @@ func NewVerificationID() VerificationID   { return VerificationID(newID("ver")) 
 func NewJobID() JobID                     { return JobID(newID("job")) }
 func NewMessageID() MessageID             { return MessageID(newID("msg")) }
 func NewDeliveryID() DeliveryID           { return DeliveryID(newID("dly")) }
+func NewWorkflowRunID() WorkflowRunID     { return WorkflowRunID(newID("wfr")) }
 
 func newID(prefix string) string {
 	var data [16]byte

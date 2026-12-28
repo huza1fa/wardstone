@@ -96,7 +96,7 @@ func clearRuntimeEnvironment(t *testing.T) {
 	for _, key := range []string{
 		"WARDSTONE_CONFIG_FILE", "WARDSTONE_DATABASE_URL", "WARDSTONE_OPERATOR_TOKEN", "WARDSTONE_MODE",
 		"WARDSTONE_JIRA_WEBHOOK_SECRET", "WARDSTONE_JIRA_BASE_URL", "WARDSTONE_JIRA_EMAIL", "WARDSTONE_JIRA_API_TOKEN",
-		"WARDSTONE_TEST_EXECUTION_ENABLED", "WARDSTONE_AI_KEY", "WARDSTONE_MODEL_STRUCTURED_OUTPUT", "WARDSTONE_GOOGLE_ACCESS_TOKEN", "WARDSTONE_OPENAI_BASE_URL", "WARDSTONE_OPENAI_API_KEY", "WARDSTONE_OPENAI_MODEL",
+		"WARDSTONE_TEST_EXECUTION_ENABLED", "WARDSTONE_AI_KEY", "WARDSTONE_MODEL_STRUCTURED_OUTPUT", "WARDSTONE_GOOGLE_ACCESS_TOKEN", "WARDSTONE_GOOGLE_CREDENTIALS_FILE", "WARDSTONE_GOOGLE_ADMIN_SUBJECT", "WARDSTONE_WORKFLOW_CALLBACK_TOKEN", "WARDSTONE_OPENAI_BASE_URL", "WARDSTONE_OPENAI_API_KEY", "WARDSTONE_OPENAI_MODEL",
 	} {
 		t.Setenv(key, "")
 	}
@@ -232,6 +232,58 @@ func TestSyntheticExecutionIsOptIn(t *testing.T) {
 			c, err := Load()
 			if (err == nil) != tc.valid || (err == nil && c.TestExecutionEnabled != tc.enabled) {
 				t.Fatalf("enabled=%v err=%v", c.TestExecutionEnabled, err)
+			}
+		})
+	}
+}
+
+func TestShippedWorkflowExampleLoads(t *testing.T) {
+	t.Parallel()
+	var config Config
+	if err := loadPolicy("../../examples/workflows.yaml", &config); err != nil {
+		t.Fatal(err)
+	}
+	if len(config.Workflows) != 2 || config.Workflows[1].GroupBy != "CVE" || config.Workflows[1].Steps[2].Due != 7*24*time.Hour {
+		t.Fatalf("workflows = %+v", config.Workflows)
+	}
+}
+
+func TestWorkflowConfigurationIsStrict(t *testing.T) {
+	t.Parallel()
+	base := "capabilities:\n  google.users.get:\n    mode: allow\nspecialists:\n  - name: help_desk\n    instructions: Help\nworkflows:\n"
+	step := "    steps:\n      - id: look\n        type: investigate\n        specialist: help_desk\n"
+	for name, workflow := range map[string]string{
+		"unknown key":      "  - name: a\n    approve_automatically: true\n    match:\n      projects: [SEC]\n" + step,
+		"unknown step key": "  - name: a\n    match:\n      projects: [SEC]\n" + step + "        capabilities: [google.groups.add_member]\n",
+		"no selector":      "  - name: a\n" + step,
+		"duplicate name":   strings.Repeat("  - name: a\n    match:\n      projects: [SEC]\n"+step, 2),
+	} {
+		path := filepath.Join(t.TempDir(), "policy.yaml")
+		if err := os.WriteFile(path, []byte(base+workflow), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := loadPolicy(path, &Config{}); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestLoadRejectsAmbiguousCredentials(t *testing.T) {
+	for name, values := range map[string]map[string]string{
+		"Google file without subject": {"WARDSTONE_GOOGLE_CREDENTIALS_FILE": "key.json"},
+		"two Google credentials":      {"WARDSTONE_GOOGLE_CREDENTIALS_FILE": "key.json", "WARDSTONE_GOOGLE_ADMIN_SUBJECT": "admin@example.com", "WARDSTONE_GOOGLE_ACCESS_TOKEN": "token"},
+		"shared callback token":       {"WARDSTONE_WORKFLOW_CALLBACK_TOKEN": "operator-secret"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearRuntimeEnvironment(t)
+			t.Setenv("WARDSTONE_CONFIG_FILE", "testdata/valid.yaml")
+			t.Setenv("WARDSTONE_DATABASE_URL", "postgres://example.test/wardstone")
+			t.Setenv("WARDSTONE_OPERATOR_TOKEN", "operator-secret")
+			for key, value := range values {
+				t.Setenv(key, value)
+			}
+			if _, err := Load(); err == nil || strings.Contains(err.Error(), "operator-secret") {
+				t.Fatalf("err = %v", err)
 			}
 		})
 	}

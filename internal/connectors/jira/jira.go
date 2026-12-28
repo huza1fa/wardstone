@@ -3,6 +3,7 @@ package jira
 import (
 	"context"
 	"errors"
+	"regexp"
 	"time"
 
 	"github.com/wardstone-project/wardstone/internal/domain"
@@ -11,14 +12,16 @@ import (
 const Name domain.ConnectorName = "jira"
 
 type TicketPayload struct {
-	ExternalID    string   `json:"external_id"`
-	Summary       string   `json:"summary"`
-	Description   string   `json:"description"`
-	ReporterEmail string   `json:"reporter_email"`
-	IssueType     string   `json:"issue_type"`
-	RequestType   string   `json:"request_type"`
-	Components    []string `json:"components"`
-	Labels        []string `json:"labels"`
+	ExternalID    string `json:"external_id"`
+	Summary       string `json:"summary"`
+	Description   string `json:"description"`
+	ReporterEmail string `json:"reporter_email"`
+	// Project is optional. When absent it is read from an issue key such as SEC-42.
+	Project     string   `json:"project"`
+	IssueType   string   `json:"issue_type"`
+	RequestType string   `json:"request_type"`
+	Components  []string `json:"components"`
+	Labels      []string `json:"labels"`
 	// Fields is the allowlisted, flattened subset of Jira custom fields that
 	// the automation sends to Wardstone. Nested Jira payloads must be flattened
 	// by the connector boundary rather than passed to the model unexamined.
@@ -51,6 +54,7 @@ func Normalize(payload TicketPayload, now time.Time) (domain.Ticket, error) {
 		Summary: payload.Summary, Description: payload.Description,
 		ReporterEmail: payload.ReporterEmail,
 		Metadata: domain.TicketMetadata{
+			Project:   projectKey(payload),
 			IssueType: payload.IssueType, RequestType: payload.RequestType,
 			Components: append([]string(nil), payload.Components...),
 			Labels:     append([]string(nil), payload.Labels...), Fields: cloneFields(payload.Fields),
@@ -61,6 +65,18 @@ func Normalize(payload TicketPayload, now time.Time) (domain.Ticket, error) {
 		return domain.Ticket{}, err
 	}
 	return ticket, nil
+}
+
+var issueKey = regexp.MustCompile(`^([A-Z][A-Z0-9_]{1,63})-[0-9]+$`)
+
+func projectKey(payload TicketPayload) string {
+	if payload.Project != "" {
+		return payload.Project
+	}
+	if match := issueKey.FindStringSubmatch(payload.ExternalID); match != nil {
+		return match[1]
+	}
+	return ""
 }
 
 func cloneFields(fields map[string][]string) map[string][]string {

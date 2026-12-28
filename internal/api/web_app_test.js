@@ -861,3 +861,61 @@ test("console intake accepts explicit access selectors and rejects malformed fie
  const payload=JSON.parse(requests.find(r=>r.url==="/v1/admin/cases").options.body);
  assert.deepEqual(payload.metadata.fields,{"Access resource":["Engineering tools"],"Access user":["person@example.com"]});
 });
+
+const workflowRun = (steps, extra = {}) => ({ id: "run-1", workflow: "cve-triage", status: "RUNNING", latest_investigation_id: "latest", ticket: { external_id: "SEC-1", summary: "<b>Patch</b>" }, related_tickets: [], steps, ...extra });
+const workflowPage = (run) => ({ body: { definitions: [{ name: "cve-triage" }], runs: [run] } });
+const buttonNamed = (root, label) => descendants(root).find((item) => item.tagName === "button" && item.textContent === label);
+
+test("workflow steps separate reported work from work Wardstone did", async () => {
+  const { get } = harness({ "/v1/admin/workflows": workflowPage(workflowRun([
+    { id: "triage", type: "investigate", status: "COMPLETED", proof: "wardstone", actor: "workflow", outcome: "done" },
+    { id: "patch", type: "task", status: "COMPLETED", proof: "tool", actor: "patch-tool", outcome: "done", note: "<script>x</script>" },
+    { id: "verify", type: "task", status: "ACTIVE", assignee: "Endpoint team", instructions: "Check devices", due_at: "2020-01-01T00:00:00Z", overdue: true },
+  ], { related_tickets: [{ external_id: "SEC-2" }] })) });
+  await get("workflow-refresh").listeners.click();
+  const text = textOf(get("workflow-list"));
+  for (const value of ["Done by Wardstone", "reported by patch-tool. Wardstone did not check it", "<script>x</script>", "<b>Patch</b>", "Endpoint team: Check devices", "overdue", "Also covers: SEC-2"]) assert.ok(text.includes(value), `Missing ${value}`);
+  assert.ok(buttonNamed(get("workflow-list"), "Mark as done") && !buttonNamed(get("workflow-list"), "Continue"));
+  assert.equal(get("workflow-badge").hidden, true);
+});
+
+test("a workflow decision is attributed, idempotent, and survives background refresh", async () => {
+  let attempts = 0;
+  const path = "/v1/admin/workflows/runs/run-1/steps/approve/decision";
+  const { get, requests } = harness({
+    "/v1/admin/workflows": workflowPage(workflowRun([{ id: "approve", type: "approval", status: "ACTIVE", instructions: "Confirm the plan" }])),
+    [path]: () => (++attempts === 1 ? { status: 500, body: { error: "Connection lost." } } : { body: { status: "recorded" } }),
+  });
+  get("operator-token").value = "operator-secret";
+  await submit(get("connection-form"));
+  await settle();
+  assert.equal(get("workflow-badge").textContent, "1");
+  const form = descendants(get("workflow-list")).find((item) => item.tagName === "form");
+  const click = () => buttonNamed(form, "Continue").listeners.click();
+  await click();
+  assert.equal(attempts, 0);
+  const inputs = descendants(form).filter((item) => item.tagName === "input");
+  inputs[0].value = "Operator"; inputs[1].value = "Plan is right";
+  await click(); await settle();
+  assert.ok(textOf(form).includes("Connection lost."));
+  get("refresh").listeners.click(); await settle();
+  await click(); await settle();
+  const bodies = requests.filter((item) => item.url === path).map((item) => JSON.parse(item.options.body));
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0].request_id, bodies[1].request_id);
+  assert.deepEqual([bodies[0].actor, bodies[0].reason, bodies[0].decision], ["Operator", "Plan is right", "continue"]);
+});
+
+test("a failed step sends the operator to the case instead of offering a decision", async () => {
+  const { get } = harness({ "/v1/admin/workflows": workflowPage(workflowRun([{ id: "triage", type: "investigate", status: "ACTIVE", investigation_status: "FAILED" }])) });
+  await get("workflow-refresh").listeners.click();
+  assert.ok(textOf(get("workflow-list")).includes("Open the case to retry it"));
+  assert.ok(!buttonNamed(get("workflow-list"), "Continue") && buttonNamed(get("workflow-list"), "Cancel workflow"));
+});
+
+test("workflows stay hidden when none are configured", async () => {
+  const { get } = harness({ "/v1/admin/workflows": { body: { definitions: [], runs: [] } } });
+  await get("workflow-refresh").listeners.click();
+  assert.equal(get("workflows").hidden, true);
+  assert.equal(get("workflows-nav").hidden, true);
+});

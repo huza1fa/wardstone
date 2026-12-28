@@ -18,6 +18,7 @@ import (
 	"github.com/wardstone-project/wardstone/internal/domain"
 	"github.com/wardstone-project/wardstone/internal/executor"
 	"github.com/wardstone-project/wardstone/internal/investigations"
+	"github.com/wardstone-project/wardstone/internal/workflows"
 )
 
 const maxRequestBody = 1 << 20
@@ -73,6 +74,9 @@ type Server struct {
 	webhookSecret        string
 	operatorToken        string
 	now                  func() time.Time
+	workflows            WorkflowStore
+	workflowDefinitions  *workflows.Set
+	workflowToken        string
 }
 
 func WithSetup(service SetupService) Option {
@@ -150,6 +154,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/admin/investigations/{id}/cancel", s.cancelCase)
 	mux.HandleFunc("POST /v1/admin/investigations/{id}/retry", s.retryCase)
 	mux.HandleFunc("POST /v1/admin/investigations/{id}/reply", s.replyToCase)
+	mux.HandleFunc("GET /v1/admin/workflows", s.listWorkflows)
+	mux.HandleFunc("POST /v1/admin/workflows/runs/{id}/steps/{step}/decision", s.decideWorkflowStep)
+	mux.HandleFunc("POST /v1/admin/workflows/runs/{id}/steps/{step}/complete", s.completeWorkflowTask)
+	mux.HandleFunc("POST /v1/admin/workflows/runs/{id}/cancel", s.cancelWorkflow)
+	mux.HandleFunc("POST /v1/workflows/tasks", s.reportWorkflowTask)
 	mux.HandleFunc("POST /v1/tickets/jira", s.receiveJira)
 	mux.HandleFunc("POST /v1/tickets/jira/replies", s.receiveJiraReply)
 	mux.HandleFunc("GET /v1/investigations/{id}", s.getInvestigation)
@@ -204,8 +213,8 @@ func (s *Server) receiveJiraReply(writer http.ResponseWriter, request *http.Requ
 		writeError(writer, http.StatusNotFound, "investigation not found")
 		return
 	}
-	if errors.Is(err, investigations.ErrNotAwaitingReply) {
-		writeError(writer, http.StatusConflict, "investigation is not awaiting a requester reply")
+	if errors.Is(err, investigations.ErrReplyLimit) {
+		writeError(writer, http.StatusConflict, "case reached its attempt limit; an operator must continue it")
 		return
 	}
 	if errors.Is(err, investigations.ErrUnauthorizedReply) {

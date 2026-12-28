@@ -85,3 +85,6 @@ func (q *renewQueue) Renew(context.Context, Job, time.Duration) error {
 }
 func (*renewQueue) Complete(context.Context, Job) error     { return nil }
 func (*renewQueue) Fail(context.Context, Job, string) error { return nil }
+func (*renewQueue) Retry(context.Context, Job, string, time.Duration) error {
+	return nil
+}

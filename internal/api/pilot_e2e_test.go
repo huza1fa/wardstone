@@ -58,7 +58,7 @@ func pilotService(t *testing.T, pool *pgxpool.Pool, model *pilotModel, collector
 	if len(riskConfig) > 0 {
 		vendorRisk = riskConfig[0]
 	}
-	service, err := investigations.NewService(store, collectors, model, registry, policy.New(domain.OperatingModeReview, registry, nil), investigations.Config{VendorRisk: vendorRisk, MaxConcurrentCollectors: 2, CollectorTimeout: time.Second, ModelTimeout: time.Second, PromptVersion: "pilot-test", Specialists: roles, RoutingRules: rules, IntentClassification: &intent})
+	service, err := investigations.NewService(store, collectors, model, registry, policy.New(domain.OperatingModeReview, registry, nil), investigations.Config{VendorRisk: vendorRisk, MaxConcurrentCollectors: 2, CollectorTimeout: time.Second, ModelTimeout: time.Second, PromptVersion: "pilot-test", ModelRetryDelay: time.Millisecond, Specialists: roles, RoutingRules: rules, IntentClassification: &intent})
 	if err != nil {
 		t.Fatal(err)
 	}

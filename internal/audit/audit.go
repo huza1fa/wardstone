@@ -44,6 +44,16 @@ const (
 	RequesterDeliveryReconciled EventType = "requester.delivery_reconciled"
 	RequesterResendRequested    EventType = "requester.resend_requested"
 	RequesterMessageReviewed    EventType = "requester.message_reviewed"
+	ModelRetried                EventType = "model.retried"
+	InvestigationRetryScheduled EventType = "investigation.retry_scheduled"
+	CaseFollowUpCreated         EventType = "case.follow_up_created"
+	CaseAttemptCreated          EventType = "case.attempt_created"
+	WorkflowStarted             EventType = "workflow.started"
+	WorkflowJoined              EventType = "workflow.joined"
+	WorkflowStepStarted         EventType = "workflow.step_started"
+	WorkflowStepFinished        EventType = "workflow.step_finished"
+	WorkflowDecisionNeeded      EventType = "workflow.decision_needed"
+	WorkflowFinished            EventType = "workflow.finished"
 )
 
 type ActorType string

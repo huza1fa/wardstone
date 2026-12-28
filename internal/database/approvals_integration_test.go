@@ -12,7 +12,6 @@ import (
 	approvalstate "github.com/wardstone-project/wardstone/internal/approvals"
 	"github.com/wardstone-project/wardstone/internal/audit"
 	"github.com/wardstone-project/wardstone/internal/domain"
-	"github.com/wardstone-project/wardstone/internal/investigations"
 	"github.com/wardstone-project/wardstone/internal/specialists"
 	"github.com/wardstone-project/wardstone/internal/worker"
 )
@@ -268,8 +267,15 @@ func TestRequesterConversationPostgres(t *testing.T) {
 	}
 	if _, _, err := store.ReceiveRequesterReply(ctx, "jira", "TEST-"+string(ticketID), domain.CaseMessage{
 		ID: domain.NewMessageID(), Source: "jira", ExternalID: "new-comment-" + string(investigationID), Direction: domain.MessageInbound, Body: "Another detail", CreatedAt: now,
-	}, now); !errors.Is(err, investigations.ErrNotAwaitingReply) {
-		t.Fatalf("second distinct reply error = %v, want %v", err, investigations.ErrNotAwaitingReply)
+	}, now); err != nil {
+		t.Fatalf("reply to a pending investigation was dropped: %v", err)
+	}
+	if messages, err := store.ListMessages(ctx, investigationID); err != nil || len(messages) != 3 {
+		t.Fatalf("messages = %+v, err=%v", messages, err)
+	}
+	var pendingJobs int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE investigation_id=$1 AND status='PENDING'`, investigationID).Scan(&pendingJobs); err != nil || pendingJobs != 0 {
+		t.Fatalf("reply queued a duplicate run: pending=%d err=%v", pendingJobs, err)
 	}
 }
 

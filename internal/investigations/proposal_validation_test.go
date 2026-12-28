@@ -154,7 +154,11 @@ func TestInactiveCollectorValidatorsSeeOnlyReferencedFrozenObservations(t *testi
 			if (err == nil) != wantSuccess {
 				t.Fatalf("mode=%s err=%v", mode, err)
 			}
+			// Every rejected answer is checked again after the one in-run retry.
 			wantCalls := 1
+			if !wantSuccess {
+				wantCalls = 2
+			}
 			if mode == "unlisted capability" {
 				wantCalls = 0
 			}

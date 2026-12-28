@@ -106,6 +106,12 @@ func TestCaseMemoryMigrationPreservesUnknownLegacyProvenance(t *testing.T) {
 
 	apply("000011_operator_cases.sql")
 	apply("000012_test_execution.sql")
+	apply("000013_workflows.sql")
+	for _, table := range []string{"audit_events", "case_messages"} {
+		if _, err := pool.Exec(ctx, `TRUNCATE `+table+` CASCADE`); err == nil {
+			t.Fatalf("append-only table %s can be truncated", table)
+		}
+	}
 	if err := CheckSchema(ctx, pool); err != nil {
 		t.Fatalf("upgraded schema: %v", err)
 	}
