@@ -17,6 +17,7 @@ import (
 	"github.com/wardstone-project/wardstone/internal/domain"
 	"github.com/wardstone-project/wardstone/internal/policy"
 	"github.com/wardstone-project/wardstone/internal/specialists"
+	"github.com/wardstone-project/wardstone/internal/workflows"
 )
 
 type Config struct {
@@ -51,6 +52,11 @@ type Config struct {
 	Specialists           []specialists.Profile
 	RoutingRules          []specialists.RouteRule
 	IntentClassification  specialists.IntentConfig
+	Workflows             []workflows.Definition
+	WorkflowCallbackToken string
+	// Google service-account settings, an alternative to a static access token.
+	GoogleCredentialsFile string
+	GoogleAdminSubject    string
 }
 
 type AccessHelpConfig struct{ resources map[string]string }
@@ -70,19 +76,22 @@ func Load() (Config, error) {
 		return Config{}, errors.New("WARDSTONE_CONFIG_FILE is required")
 	}
 	config := Config{
-		DatabaseURL:       os.Getenv("WARDSTONE_DATABASE_URL"),
-		ListenAddress:     valueOrDefault("WARDSTONE_LISTEN_ADDRESS", "127.0.0.1:8080"),
-		Mode:              domain.OperatingMode(valueOrDefault("WARDSTONE_MODE", string(domain.OperatingModeShadow))),
-		JiraWebhookSecret: os.Getenv("WARDSTONE_JIRA_WEBHOOK_SECRET"),
-		JiraBaseURL:       os.Getenv("WARDSTONE_JIRA_BASE_URL"),
-		JiraEmail:         os.Getenv("WARDSTONE_JIRA_EMAIL"),
-		JiraAPIToken:      os.Getenv("WARDSTONE_JIRA_API_TOKEN"),
-		OperatorToken:     os.Getenv("WARDSTONE_OPERATOR_TOKEN"),
-		GoogleBaseURL:     valueOrDefault("WARDSTONE_GOOGLE_BASE_URL", "https://admin.googleapis.com/admin/directory/v1"),
-		GoogleAccessToken: os.Getenv("WARDSTONE_GOOGLE_ACCESS_TOKEN"),
-		OpenAIBaseURL:     valueOrDefault("WARDSTONE_OPENAI_BASE_URL", "https://api.openai.com/v1"),
-		OpenAIAPIKey:      os.Getenv("WARDSTONE_OPENAI_API_KEY"),
-		OpenAIModel:       os.Getenv("WARDSTONE_OPENAI_MODEL"),
+		DatabaseURL:           os.Getenv("WARDSTONE_DATABASE_URL"),
+		ListenAddress:         valueOrDefault("WARDSTONE_LISTEN_ADDRESS", "127.0.0.1:8080"),
+		Mode:                  domain.OperatingMode(valueOrDefault("WARDSTONE_MODE", string(domain.OperatingModeShadow))),
+		JiraWebhookSecret:     os.Getenv("WARDSTONE_JIRA_WEBHOOK_SECRET"),
+		JiraBaseURL:           os.Getenv("WARDSTONE_JIRA_BASE_URL"),
+		JiraEmail:             os.Getenv("WARDSTONE_JIRA_EMAIL"),
+		JiraAPIToken:          os.Getenv("WARDSTONE_JIRA_API_TOKEN"),
+		OperatorToken:         os.Getenv("WARDSTONE_OPERATOR_TOKEN"),
+		GoogleBaseURL:         valueOrDefault("WARDSTONE_GOOGLE_BASE_URL", "https://admin.googleapis.com/admin/directory/v1"),
+		GoogleAccessToken:     os.Getenv("WARDSTONE_GOOGLE_ACCESS_TOKEN"),
+		GoogleCredentialsFile: os.Getenv("WARDSTONE_GOOGLE_CREDENTIALS_FILE"),
+		GoogleAdminSubject:    os.Getenv("WARDSTONE_GOOGLE_ADMIN_SUBJECT"),
+		WorkflowCallbackToken: os.Getenv("WARDSTONE_WORKFLOW_CALLBACK_TOKEN"),
+		OpenAIBaseURL:         valueOrDefault("WARDSTONE_OPENAI_BASE_URL", "https://api.openai.com/v1"),
+		OpenAIAPIKey:          os.Getenv("WARDSTONE_OPENAI_API_KEY"),
+		OpenAIModel:           os.Getenv("WARDSTONE_OPENAI_MODEL"),
 	}
 	if err := loadPolicy(policyPath, &config); err != nil {
 		return Config{}, err
@@ -145,6 +154,14 @@ func Load() (Config, error) {
 	if configured := countConfigured(config.JiraBaseURL, config.JiraEmail, config.JiraAPIToken); configured != 0 && configured != 3 {
 		return Config{}, errors.New("WARDSTONE_JIRA_BASE_URL, WARDSTONE_JIRA_EMAIL, and WARDSTONE_JIRA_API_TOKEN must be configured together")
 	}
+	if configured := countConfigured(config.GoogleCredentialsFile, config.GoogleAdminSubject); configured == 1 {
+		return Config{}, errors.New("WARDSTONE_GOOGLE_CREDENTIALS_FILE and WARDSTONE_GOOGLE_ADMIN_SUBJECT must be configured together")
+	} else if configured == 2 && config.GoogleAccessToken != "" {
+		return Config{}, errors.New("configure either WARDSTONE_GOOGLE_ACCESS_TOKEN or a Google service account, not both")
+	}
+	if token := config.WorkflowCallbackToken; token != "" && (token == config.OperatorToken || token == config.JiraWebhookSecret) {
+		return Config{}, errors.New("WARDSTONE_WORKFLOW_CALLBACK_TOKEN must differ from the operator token and the Jira webhook secret")
+	}
 	if config.OpenAIModel == "" && config.OpenAIAPIKey != "" {
 		return Config{}, errors.New("WARDSTONE_OPENAI_MODEL is required when WARDSTONE_OPENAI_API_KEY is configured")
 	}
@@ -160,7 +177,9 @@ func (c Config) JiraConfigured() bool {
 	return c.JiraBaseURL != "" && c.JiraEmail != "" && c.JiraAPIToken != ""
 }
 
-func (c Config) GoogleConfigured() bool { return c.GoogleAccessToken != "" }
+func (c Config) GoogleConfigured() bool {
+	return c.GoogleAccessToken != "" || c.GoogleCredentialsFile != ""
+}
 
 func (c Config) ModelConfigured() bool { return c.OpenAIModel != "" }
 
@@ -210,6 +229,7 @@ func loadPolicy(path string, config *Config) error {
 			Rules  []specialists.RouteRule  `yaml:"rules"`
 			Intent specialists.IntentConfig `yaml:"intent"`
 		} `yaml:"routing"`
+		Workflows []workflows.Definition `yaml:"workflows"`
 	}
 	raw.Routing.Intent = specialists.DefaultIntentConfig()
 	decoder := yaml.NewDecoder(bytes.NewReader(contents))
@@ -277,6 +297,10 @@ func loadPolicy(path string, config *Config) error {
 	if err := raw.Routing.Intent.Validate(); err != nil {
 		return fmt.Errorf("routing intent: %w", err)
 	}
+	if _, err := workflows.NewSet(registry, raw.Workflows); err != nil {
+		return err
+	}
+	config.Workflows = raw.Workflows
 	config.Specialists = profiles
 	config.RoutingRules = append([]specialists.RouteRule(nil), raw.Routing.Rules...)
 	config.IntentClassification = raw.Routing.Intent

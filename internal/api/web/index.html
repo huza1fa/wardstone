@@ -21,6 +21,7 @@
         <a class="nav-item active" href="#overview" aria-label="Overview"><span aria-hidden="true">⌂</span><span>Overview</span></a>
         <a class="nav-item" href="#setup" aria-label="Setup"><span aria-hidden="true">⚙</span><span>Setup</span></a>
         <a class="nav-item" href="#approvals" aria-label="Approvals"><span aria-hidden="true">✓</span><span>Approvals</span> <span id="approval-badge" class="nav-badge" hidden>0</span></a>
+        <a id="workflows-nav" class="nav-item" href="#workflows" aria-label="Workflows" hidden><span aria-hidden="true">≡</span><span>Workflows</span> <span id="workflow-badge" class="nav-badge" hidden>0</span></a>
         <a class="nav-item" href="#investigations" aria-label="Investigations"><span aria-hidden="true">⌕</span><span>Investigations</span></a>
         <a class="nav-item" href="#routing-preview" aria-label="Routing preview"><span aria-hidden="true">⇢</span><span>Routing preview</span></a>
       </nav>
@@ -93,6 +94,16 @@
           <div id="approval-list" class="approval-list" aria-live="polite"></div>
         </section>
 
+        <section id="workflows" aria-labelledby="workflows-title" hidden>
+          <div class="section-heading">
+            <div><p class="eyebrow">Your process</p><h2 id="workflows-title">Workflows</h2></div>
+            <button id="workflow-refresh" class="button ghost" type="button">Refresh</button>
+          </div>
+          <p id="workflow-configured" class="detail-note"></p>
+          <p class="detail-note">Continuing a step records a process decision. It never approves a proposed infrastructure change.</p>
+          <p id="workflow-error" class="form-error" role="alert"></p>
+          <div id="workflow-list"></div>
+        </section>
         <section id="new-case" aria-labelledby="new-case-title">
           <div class="section-heading"><div><p class="eyebrow">Operator intake</p><h2 id="new-case-title">Start a case</h2></div></div>
           <details class="case-intake"><summary>Create a console case</summary><form id="create-case-form" class="report-card">

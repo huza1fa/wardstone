@@ -194,7 +194,7 @@ func TestAccessHelpEndToEndInvalidCitationsFailAtomically(t *testing.T) {
 			if len(f.messages(id)) != 0 {
 				t.Fatal("failed diagnosis persisted a requester result")
 			}
-			f.assertEvents(id, map[audit.EventType]int{audit.InvestigationFailed: 1, audit.InvestigationCompleted: 0, audit.DiagnosisGenerated: 0, audit.ActionProposed: 0})
+			f.assertEvents(id, map[audit.EventType]int{audit.ModelRetried: 1, audit.InvestigationFailed: 1, audit.InvestigationCompleted: 0, audit.DiagnosisGenerated: 0, audit.ActionProposed: 0})
 			f.assertGoogleReads(3)
 			f.assertNoSideEffects(id)
 		})
@@ -305,7 +305,7 @@ func (f *accessHelpFixture) openApplication() {
 	}
 	f.service, err = investigations.NewService(f.store, []connectors.EvidenceCollector{collector}, model, registry,
 		policy.New(domain.OperatingModeShadow, registry, map[domain.CapabilityName]policy.RuleMode{google.GroupsAddMember: policy.RuleAllow}),
-		investigations.Config{MaxConcurrentCollectors: 1, CollectorTimeout: 2 * time.Second, ModelTimeout: 2 * time.Second, PromptVersion: "access-e2e-v1",
+		investigations.Config{MaxConcurrentCollectors: 1, CollectorTimeout: 2 * time.Second, ModelTimeout: 2 * time.Second, PromptVersion: "access-e2e-v1", ModelRetryDelay: time.Millisecond,
 			Specialists: profiles, DeliverRequesterMessages: false,
 			RoutingRules: []specialists.RouteRule{{Name: "jira-access", Specialist: specialists.AccessManagement, Classification: "access_management", Match: specialists.RouteMatch{Sources: []string{"jira"}, RequestTypes: []string{"Access help"}}}},
 		})

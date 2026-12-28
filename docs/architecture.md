@@ -168,7 +168,7 @@ PostgreSQL stores:
 - `message_deliveries`, a transactional requester-message outbox with leases,
   bounded attempts, remote IDs, and delivery state.
 
-The runtime requires schema versions 1 through **12**. Migration 8 adds evidence
+The runtime requires schema versions 1 through **13**. Migration 8 adds evidence
 capability provenance and a newest-first case/capability index; it leaves legacy
 provenance empty rather than guessing from connector or kind. It also adds the
 optional `investigations.work_package`, publishable only in the
@@ -548,17 +548,21 @@ and performs no Directory calls. It does not invent observations or permissions.
 | Worker shutdown | Cancels owned investigations, releases/lets leases expire, and leaves retryable durable jobs; jobs stop after three attempts |
 | Connector timeout/throttle | Per-call timeout; bounded exponential backoff only for safe reads and explicit retryable responses |
 | Partial evidence failure | Persist structured failure, continue when enough evidence remains |
-| Model timeout | Fail the attempt without retrying model output in place; an operator may start a new investigation |
-| Malformed model output | Reject before persistence as an action; record a redacted validation failure |
+| Model timeout, throttle, or outage | One retry inside the run, then the job returns to the queue; the case fails after the third claim |
+| Malformed model output | Reject before persistence; ask once more with the rejection reason, then fail the attempt |
+| Question or handoff limit | Complete with an escalation report written by Wardstone instead of failing |
+| Reply during a run or after it ended | Repeat the run, open a linked follow-up attempt, or keep the reply for the retry |
 | Approval arrives late | Transactionally reject when expired or action digest differs |
 | Duplicate execution | Unique action/idempotency key returns the recorded result without invoking the connector again |
 | Process restart | Expired job leases become claimable; persisted investigation state determines resume/restart behavior |
 | Audit write failure | The associated state transition rolls back |
 
 Retries are operation-specific. Safe Google reads retry bounded transient
-responses within their deadline. Whole investigations are not automatically
-retried in the first slice because completed workflow stages are not yet keyed
-for replay-safe deduplication. Mutations default to no retry. A mutating capability may opt in only if its
+responses within their deadline. A run makes at most one extra model call for an
+outage and one for an unusable answer; each is audited as `model.retried`. When an
+outage outlasts that, the leased job is released with a delay and collects its
+evidence again on the next claim. Permanent errors, such as rejected credentials,
+are not retried. Mutations default to no retry. A mutating capability may opt in only if its
 connector supplies a stable idempotency key and documents vendor semantics.
 Verification is independently retryable because it is read-only.
 
@@ -590,6 +594,23 @@ on a separate administrative listener. Concurrency-sensitive packages run under
 `go test -race`. Benchmarks should target policy evaluation, capability lookup,
 action digesting, audit serialization, and job claiming; remote API latency is
 measured with integration telemetry rather than CPU benchmarks.
+
+### Workflows
+
+Migration 13 adds `workflow_runs` and `workflow_steps`. A run belongs to one ticket
+and stores the definition it started with, so configuration edits never change
+work in progress. Go alone advances a run, in the same transaction as the event
+that finished the step: a completed report, an operator decision, or a task report.
+A report that escalates, or a task reported as failed, stops for a decision.
+
+Each finished step records its proof as `wardstone`, `person`, or `tool`, so a
+report that work happened is never shown as something Wardstone checked. Later
+investigate steps receive earlier steps' results as untrusted context, without
+evidence their specialist may not read. Locks are taken on the newest attempt
+first, then its run; a run never locks another ticket's investigation.
+
+The task callback has its own token, which can only finish active tasks.
+See the [workflow guide](workflows.md).
 
 ### Operator cases and synthetic execution
 

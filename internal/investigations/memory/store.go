@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,6 +27,8 @@ type Store struct {
 	approvals      map[domain.ApprovalID]domain.Approval
 	activeApproval map[domain.ActionID]domain.ApprovalID
 	events         map[domain.InvestigationID][]audit.Event
+	replyPending   map[domain.InvestigationID]bool
+	child          map[domain.InvestigationID]domain.InvestigationID
 }
 
 func NewStore() *Store {
@@ -39,6 +42,8 @@ func NewStore() *Store {
 		approvals:      make(map[domain.ApprovalID]domain.Approval),
 		activeApproval: make(map[domain.ActionID]domain.ApprovalID),
 		events:         make(map[domain.InvestigationID][]audit.Event),
+		replyPending:   make(map[domain.InvestigationID]bool),
+		child:          make(map[domain.InvestigationID]domain.InvestigationID),
 	}
 }
 
@@ -50,6 +55,7 @@ func (s *Store) ReceiveTicket(_ context.Context, ticket domain.Ticket, investiga
 		return existing, false, nil
 	}
 	s.tickets[ticket.ID] = cloneTicket(ticket)
+	investigation.CaseID = investigation.ID
 	s.investigations[investigation.ID] = cloneInvestigation(investigation)
 	s.dedupe[key] = investigation.ID
 	s.appendEvent(investigation.ID, audit.TicketReceived, audit.ActorConnector, string(ticket.Source), ticket.CreatedAt, map[string]any{
@@ -88,6 +94,36 @@ func (s *Store) ListMessages(_ context.Context, id domain.InvestigationID) ([]do
 	result := make([]domain.CaseMessage, len(items))
 	copy(result, items)
 	return result, nil
+}
+
+// ListPriorMessages mirrors the PostgreSQL rule: an unfinished attempt's
+// unanswered question is not part of the conversation.
+func (s *Store) ListPriorMessages(_ context.Context, id domain.InvestigationID) ([]domain.CaseMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item, ok := s.investigations[id]
+	if !ok {
+		return nil, investigations.ErrNotFound
+	}
+	var result []domain.CaseMessage
+	for parent := item.ParentID; parent != ""; parent = s.investigations[parent].ParentID {
+		messages := append([]domain.CaseMessage(nil), s.messages[parent]...)
+		for s.investigations[parent].Status != domain.InvestigationCompleted && len(messages) > 0 && messages[len(messages)-1].Direction == domain.MessageOutbound {
+			messages = messages[:len(messages)-1]
+		}
+		result = append(messages, result...)
+	}
+	return result, nil
+}
+
+func (s *Store) RecordModelRetry(_ context.Context, id domain.InvestigationID, reason string, at time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.requireRunning(id); err != nil {
+		return err
+	}
+	s.appendEvent(id, audit.ModelRetried, audit.ActorSystem, "orchestrator", at, map[string]any{"reason": reason})
+	return nil
 }
 
 func (s *Store) ListEvidence(ctx context.Context, id domain.InvestigationID, capabilities []domain.CapabilityName, limit int) ([]domain.Evidence, error) {
@@ -166,6 +202,9 @@ func (s *Store) StartInvestigation(_ context.Context, id domain.InvestigationID,
 	if !ok {
 		return investigations.ErrNotFound
 	}
+	if item.Status == domain.InvestigationRunning || item.Status == domain.InvestigationPending {
+		delete(s.replyPending, id)
+	}
 	if item.Status == domain.InvestigationRunning {
 		return nil
 	}
@@ -220,6 +259,9 @@ func (s *Store) CompleteInvestigation(_ context.Context, id domain.Investigation
 	if err := s.requireRunning(id); err != nil {
 		return err
 	}
+	if s.replyPending[id] {
+		return investigations.ErrReplyArrived
+	}
 	if resultMessage != nil && (resultMessage.ID == "" || resultMessage.ExternalID == "" || resultMessage.Direction != domain.MessageOutbound || resultMessage.Body == "") {
 		return investigations.ErrInvalidTransition
 	}
@@ -234,7 +276,7 @@ func (s *Store) CompleteInvestigation(_ context.Context, id domain.Investigation
 	if data := audit.VendorRiskData(report); data != nil {
 		s.appendEvent(id, audit.VendorRiskScored, audit.ActorSystem, "vendor-risk", at, data)
 	}
-	s.appendEvent(id, audit.DiagnosisGenerated, audit.ActorModel, string(provider), at, map[string]any{"model": model})
+	s.appendEvent(id, audit.DiagnosisGenerated, investigations.ReportActor(provider), string(provider), at, map[string]any{"model": model})
 	for _, evaluation := range evaluations {
 		s.actions[id] = append(s.actions[id], cloneEvaluation(evaluation))
 		s.appendEvent(id, audit.ActionProposed, audit.ActorModel, string(provider), at, map[string]any{
@@ -288,6 +330,9 @@ func (s *Store) WaitForRequester(_ context.Context, id domain.InvestigationID, m
 	if err := s.requireRunning(id); err != nil {
 		return err
 	}
+	if s.replyPending[id] {
+		return investigations.ErrReplyArrived
+	}
 	if message.ID == "" || message.ExternalID == "" || message.Direction != domain.MessageOutbound || message.Body == "" {
 		return investigations.ErrInvalidTransition
 	}
@@ -312,21 +357,37 @@ func (s *Store) ReceiveRequesterReply(_ context.Context, source domain.Connector
 	if !ok {
 		return "", false, investigations.ErrNotFound
 	}
-	item := s.investigations[id]
-	if item.Status != domain.InvestigationWaiting {
-		return "", false, investigations.ErrNotAwaitingReply
+	for s.child[id] != "" {
+		id = s.child[id]
 	}
+	item := s.investigations[id]
 	ticket := s.tickets[item.TicketID]
-	if message.Author != ticket.ReporterEmail {
+	if !strings.EqualFold(message.Author, ticket.ReporterEmail) {
 		return "", false, investigations.ErrUnauthorizedReply
 	}
+	message.Author = ticket.ReporterEmail
+	if item.Status == domain.InvestigationCompleted {
+		parent := item
+		item = domain.Investigation{ID: domain.NewInvestigationID(), CaseID: parent.CaseID, ParentID: parent.ID, TicketID: parent.TicketID,
+			Status: domain.InvestigationPending, PromptVersion: parent.PromptVersion, Specialist: parent.Specialist, Routing: parent.Routing, CreatedAt: at}
+		s.child[parent.ID] = item.ID
+		id = item.ID
+		s.appendEvent(parent.ID, audit.CaseFollowUpCreated, audit.ActorConnector, string(source), at, map[string]any{"investigation_id": id})
+		s.appendEvent(id, audit.CaseAttemptCreated, audit.ActorConnector, string(source), at, map[string]any{"parent_id": parent.ID})
+	}
+	resumed := item.Status == domain.InvestigationWaiting
+	if resumed {
+		item.Status = domain.InvestigationPending
+	}
+	s.replyPending[id] = item.Status == domain.InvestigationRunning
 	message.InvestigationID = id
 	s.messages[id] = append(s.messages[id], message)
 	s.messageDedupe[messageKey] = id
-	item.Status = domain.InvestigationPending
-	s.investigations[id] = item
+	s.investigations[id] = cloneInvestigation(item)
 	s.appendEvent(id, audit.RequesterReplyReceived, audit.ActorConnector, string(source), at, map[string]any{"message_id": message.ID})
-	s.appendEvent(id, audit.InvestigationResumed, audit.ActorSystem, "orchestrator", at, map[string]any{"message_id": message.ID})
+	if resumed {
+		s.appendEvent(id, audit.InvestigationResumed, audit.ActorSystem, "orchestrator", at, map[string]any{"message_id": message.ID})
+	}
 	return id, true, nil
 }
 

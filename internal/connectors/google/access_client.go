@@ -104,7 +104,11 @@ func (c *HTTPClient) accessGet(ctx context.Context, path string, target any) err
 	if err != nil {
 		return connectors.NewProbeError(connectors.ProbeInvalidResponse)
 	}
-	request.Header.Set("Authorization", "Bearer "+c.token)
+	token, err := c.tokens.Token(ctx)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Accept", "application/json")
 	response, err := c.httpClient.Do(request)
 	if err != nil {

@@ -18,6 +18,8 @@ import (
 	"github.com/wardstone-project/wardstone/internal/connectors"
 	"github.com/wardstone-project/wardstone/internal/domain"
 	"github.com/wardstone-project/wardstone/internal/specialists"
+	"github.com/wardstone-project/wardstone/internal/worker"
+	"github.com/wardstone-project/wardstone/internal/workflows"
 )
 
 const (
@@ -29,6 +31,8 @@ const (
 	defaultMaxHandoffs      = 3
 	defaultMaxFollowUps     = 3
 	maxIntentInputBytes     = 64 << 10
+	defaultModelRetryDelay  = time.Second
+	maxReplyReruns          = 3
 )
 
 type PolicyEvaluator interface {
@@ -55,6 +59,11 @@ type Config struct {
 	Specialists              *specialists.Registry
 	RoutingRules             []specialists.RouteRule
 	IntentClassification     *specialists.IntentConfig
+	// ModelRetryDelay separates the model calls one run may make. Zero
+	// selects one second.
+	ModelRetryDelay time.Duration
+	// Workflows are matched before routing rules and require a WorkflowStore.
+	Workflows *workflows.Set
 }
 
 type Service struct {
@@ -69,6 +78,7 @@ type Service struct {
 	dispatcher  *specialists.Dispatcher
 	intent      specialists.IntentConfig
 	candidates  []agent.IntentCandidate
+	workflows   WorkflowStore
 }
 
 func NewService(store Store, collectors []connectors.EvidenceCollector, model agent.ModelProvider, registry *capabilities.Registry, policy PolicyEvaluator, config Config) (*Service, error) {
@@ -98,6 +108,16 @@ func NewService(store Store, collectors []connectors.EvidenceCollector, model ag
 	}
 	if config.MaxHandoffs < 1 || config.MaxFollowUpQuestions < 1 {
 		return nil, errors.New("handoff and follow-up question limits must be positive")
+	}
+	if config.ModelRetryDelay == 0 {
+		config.ModelRetryDelay = defaultModelRetryDelay
+	}
+	if config.ModelRetryDelay < 0 {
+		return nil, errors.New("model retry delay must not be negative")
+	}
+	workflowStore, _ := store.(WorkflowStore)
+	if workflowStore == nil && len(config.Workflows.Definitions()) > 0 {
+		return nil, errors.New("workflows require a store that supports them")
 	}
 	var err error
 	config.VendorRisk, err = config.VendorRisk.Validated()
@@ -162,7 +182,7 @@ func NewService(store Store, collectors []connectors.EvidenceCollector, model ag
 	return &Service{
 		store: store, collectors: append([]connectors.EvidenceCollector(nil), collectors...),
 		model: model, registry: registry, policy: policy, config: config, clock: realClock{},
-		specialists: config.Specialists, dispatcher: dispatcher, intent: intent, candidates: candidates,
+		specialists: config.Specialists, dispatcher: dispatcher, intent: intent, candidates: candidates, workflows: workflowStore,
 	}, nil
 }
 
@@ -209,72 +229,78 @@ func (s *Service) ListMessages(ctx context.Context, id domain.InvestigationID) (
 	return s.store.ListMessages(ctx, id)
 }
 
+// Run performs one investigation attempt. A transient failure leaves the case
+// open when the worker holding the job lease can still retry it.
 func (s *Service) Run(ctx context.Context, id domain.InvestigationID) (runErr error) {
 	existing, err := s.store.GetInvestigation(ctx, id)
 	if err != nil {
 		return fmt.Errorf("load investigation: %w", err)
 	}
-	if existing.Status == domain.InvestigationCompleted || existing.Status == domain.InvestigationCancelled || existing.Status == domain.InvestigationFailed {
-		return nil
-	}
-	if existing.Status == domain.InvestigationWaiting {
+	if !runnable(existing) {
 		return nil
 	}
 	defer func() {
 		if runErr == nil || ctx.Err() != nil {
 			return
 		}
+		if _, transient := agent.AsTransient(runErr); transient {
+			if job, leased := worker.LeaseFromContext(ctx); leased && job.CanRetry() {
+				return
+			}
+		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		_ = s.store.FailInvestigation(cleanupCtx, id, runErr.Error(), s.clock.Now())
 	}()
+	for rerun := 0; rerun < maxReplyReruns; rerun++ {
+		if rerun > 0 {
+			if existing, err = s.store.GetInvestigation(ctx, id); err != nil {
+				return fmt.Errorf("reload investigation: %w", err)
+			}
+			if !runnable(existing) {
+				return nil
+			}
+		}
+		if err = s.runOnce(ctx, id, existing); !errors.Is(err, ErrReplyArrived) {
+			return err
+		}
+	}
+	return &agent.TransientError{Err: err}
+}
+
+func runnable(item domain.Investigation) bool {
+	return item.Status == domain.InvestigationPending || item.Status == domain.InvestigationRunning
+}
+
+func (s *Service) runOnce(ctx context.Context, id domain.InvestigationID, existing domain.Investigation) error {
 	ticket, err := s.store.GetTicket(ctx, id)
 	if err != nil {
 		return fmt.Errorf("load ticket: %w", err)
 	}
 	if existing.Specialist == "" {
-		decision := s.dispatcher.Dispatch(ticket)
-		if decision.Source == domain.RoutingSourceFallback {
-			decision, err = s.classifyIntent(ctx, ticket, decision)
-			if err != nil {
-				return fmt.Errorf("classify ticket intent: %w", err)
-			}
-		}
-		if err := ctx.Err(); err != nil {
+		if existing.Specialist, err = s.dispatch(ctx, id, ticket); err != nil {
 			return err
 		}
-		if err := s.store.Dispatch(ctx, id, decision, s.clock.Now()); err != nil {
-			return fmt.Errorf("dispatch investigation: %w", err)
-		}
-		existing.Specialist = decision.Specialist
+	}
+	workflow, err := s.workflowContext(ctx, id)
+	if err != nil {
+		return err
+	}
+	if workflow != nil && workflow.GroupedWith != nil {
+		return s.completeGrouped(ctx, id, ticket, *workflow)
 	}
 	profile, ok := s.specialists.Get(existing.Specialist)
 	if !ok {
 		return fmt.Errorf("investigation has unknown specialist %q", existing.Specialist)
 	}
-	messages, err := s.store.ListMessages(ctx, id)
-	if err != nil {
-		return fmt.Errorf("load conversation: %w", err)
-	}
-	// The immutable ledger retains model drafts; reasoning uses the text an
-	// operator actually approved, including edits, on subsequent runs.
-	if reader, ok := s.store.(interface {
-		ListDeliveries(context.Context, domain.InvestigationID) ([]domain.MessageDelivery, error)
-	}); ok {
-		deliveries, err := reader.ListDeliveries(ctx, id)
-		if err != nil {
-			return fmt.Errorf("load reviewed conversation: %w", err)
-		}
-		for i := range messages {
-			for _, d := range deliveries {
-				if d.MessageID == messages[i].ID && d.ReviewedBody != "" {
-					messages[i].Body = d.ReviewedBody
-				}
-			}
-		}
-	}
+	// Start before reading the conversation: a reply stored after this point
+	// marks the run stale, so its result is rejected instead of ignoring it.
 	if err := s.store.StartInvestigation(ctx, id, s.clock.Now()); err != nil {
 		return fmt.Errorf("start investigation: %w", err)
+	}
+	messages, err := s.conversation(ctx, id)
+	if err != nil {
+		return err
 	}
 
 	activeCollectors := make([]connectors.EvidenceCollector, 0, len(s.collectors))
@@ -327,7 +353,7 @@ func (s *Service) Run(ctx context.Context, id domain.InvestigationID) (runErr er
 			callCtx, cancel := context.WithTimeout(groupCtx, s.config.CollectorTimeout)
 			defer cancel()
 			collectorTicket := ticket
-			collectorTicket.Metadata = ticket.Metadata.Clone()
+			collectorTicket.Metadata = collectorMetadata(ticket.Metadata, workflow, collector.Capability())
 			var evidence []domain.Evidence
 			var collectErr error
 			if contextual, ok := collector.(contextualCollector); ok {
@@ -396,11 +422,21 @@ func (s *Service) Run(ctx context.Context, id domain.InvestigationID) (runErr er
 		c := s.vendorReviewContext(evidence)
 		vendorContext = &c
 	}
+	constraint := agent.ConstraintForEvidence(evidence)
+	handoffTargets := append([]domain.SpecialistName{}, profile.HandoffTargets...)
+	if workflow != nil {
+		// The workflow, not a specialist, decides who works next.
+		handoffTargets, handoffOptions = []domain.SpecialistName{}, nil
+		if workflow.Step.NoQuestions {
+			constraint = "final_report"
+		}
+	}
 	request, freshEvidence, err := s.boundedCaseRequest(agent.Request{
 		InvestigationID: id, Ticket: ticket, Conversation: messages, Warnings: warnings, Handoffs: handoffs,
 		Specialist: profile.Name, Instructions: profile.Instructions,
-		PermittedActions: append([]domain.CapabilityName{}, profile.AllowedCapabilities...), HandoffTargets: append([]domain.SpecialistName{}, profile.HandoffTargets...),
-		ResponseConstraint: agent.ConstraintForEvidence(evidence),
+		PermittedActions: append([]domain.CapabilityName{}, profile.AllowedCapabilities...), HandoffTargets: handoffTargets,
+		ResponseConstraint: constraint,
+		Workflow:           s.workflowPrompt(workflow, profile),
 		HandoffOptions:     handoffOptions,
 		ActionContracts:    actionContracts,
 		VendorReview:       vendorContext,
@@ -413,131 +449,46 @@ func (s *Service) Run(ctx context.Context, id domain.InvestigationID) (runErr er
 	if vendorContext != nil {
 		scoringContext = vendorContext.Clone()
 	}
-	supplied := cloneEvidence(request.Evidence)
-
-	modelCtx, cancel := context.WithTimeout(ctx, s.config.ModelTimeout)
-	result, err := s.model.Diagnose(modelCtx, request)
-	cancel()
+	answer, err := s.diagnose(ctx, id, request, answerContext{
+		id: id, profile: profile, constraint: constraint, handoffs: workflow == nil,
+		scoring: scoringContext, supplied: cloneEvidence(request.Evidence), current: evidence, fresh: freshEvidence,
+	})
 	if err != nil {
-		return fmt.Errorf("generate diagnosis: %w", err)
+		return err
 	}
-	if agent.ConstraintForEvidence(evidence) == "final_report" && (result.FollowUpQuestion != "" || result.Handoff != nil) {
-		return errors.New("operator-intervention evidence requires a final escalation report, not a requester question or handoff")
-	}
-	if len(result.FollowUpQuestion) > maxFollowUpQuestionSize {
-		return fmt.Errorf("model follow-up question exceeds %d bytes", maxFollowUpQuestionSize)
-	}
-	if result.FollowUpQuestion != "" && (strings.TrimSpace(result.FollowUpQuestion) == "" || !utf8.ValidString(result.FollowUpQuestion) || strings.ContainsRune(result.FollowUpQuestion, 0)) {
-		return errors.New("model follow-up question must be nonblank valid UTF-8 without NUL")
-	}
-	if result.Handoff != nil {
-		if result.Diagnosis != "" || result.FollowUpQuestion != "" || len(result.Actions) != 0 || result.WorkPackage != nil || result.VendorAssessment != nil {
-			return errors.New("model handoff cannot include a diagnosis, question, actions, or work package")
-		}
-		if result.Handoff.Specialist == "" || strings.TrimSpace(result.Handoff.Reason) == "" || len(result.Handoff.Reason) > maxActionReasonSize || !utf8.ValidString(result.Handoff.Reason) || strings.ContainsRune(result.Handoff.Reason, 0) {
-			return errors.New("model handoff requires a target specialist and concise reason")
-		}
-		if !s.specialists.AllowsHandoff(profile.Name, result.Handoff.Specialist) {
-			return fmt.Errorf("specialist %q cannot hand off to %q", profile.Name, result.Handoff.Specialist)
-		}
-		if err := s.checkLimit(ctx, id, audit.SpecialistHandedOff, s.config.MaxHandoffs, "handoff"); err != nil {
+	if answer.handoff != nil {
+		reached, err := s.limitReached(ctx, id, audit.SpecialistHandedOff, s.config.MaxHandoffs)
+		if err != nil {
 			return err
 		}
-		if err := s.store.Handoff(ctx, id, profile.Name, result.Handoff.Specialist, result.Handoff.Reason, s.clock.Now()); err != nil {
+		if reached {
+			return s.escalate(ctx, id, ticket, fmt.Sprintf("The handoff limit of %d was reached.", s.config.MaxHandoffs),
+				fmt.Sprintf("%s wanted to hand off to %s: %s", profile.Name, answer.handoff.Specialist, answer.handoff.Reason))
+		}
+		if err := s.store.Handoff(ctx, id, profile.Name, answer.handoff.Specialist, answer.handoff.Reason, s.clock.Now()); err != nil {
 			return fmt.Errorf("handoff investigation: %w", err)
 		}
 		return nil
 	}
-	if result.FollowUpQuestion != "" {
-		if result.Diagnosis != "" || len(result.Actions) != 0 || result.WorkPackage != nil || result.VendorAssessment != nil {
-			return errors.New("model follow-up question cannot include a diagnosis, actions, or work package")
-		}
-		if err := s.checkLimit(ctx, id, audit.RequesterQuestionAsked, s.config.MaxFollowUpQuestions, "follow-up question"); err != nil {
+	if answer.question != "" {
+		reached, err := s.limitReached(ctx, id, audit.RequesterQuestionAsked, s.config.MaxFollowUpQuestions)
+		if err != nil {
 			return err
 		}
-		messageID := domain.NewMessageID()
-		message := domain.CaseMessage{
-			ID: messageID, InvestigationID: id, Source: ticket.Source,
-			ExternalID: "wardstone:" + string(messageID), Direction: domain.MessageOutbound,
-			Author: "wardstone", Body: result.FollowUpQuestion, CreatedAt: s.clock.Now(),
+		if reached {
+			return s.escalate(ctx, id, ticket, fmt.Sprintf("The follow-up question limit of %d was reached.", s.config.MaxFollowUpQuestions),
+				"Unanswered question: "+answer.question)
 		}
-		if err := s.store.WaitForRequester(ctx, id, message, s.config.DeliverRequesterMessages, s.clock.Now()); err != nil {
+		if err := s.store.WaitForRequester(ctx, id, s.outbound(id, ticket, answer.question), s.config.DeliverRequesterMessages, s.clock.Now()); err != nil {
 			return fmt.Errorf("wait for requester: %w", err)
 		}
 		return nil
 	}
-	result, err = FinalizeReport(profile.Name, scoringContext, result, supplied, evidence)
-	if err != nil {
-		return err
-	}
-	if len(result.Actions) > maxProposedActions {
-		return fmt.Errorf("model proposed %d actions; limit is %d", len(result.Actions), maxProposedActions)
-	}
-	// Snapshot all proposals before calling any component that may retain or
-	// mutate its input, so validators cannot rewrite later provider proposals.
-	proposals := make([]agent.ProposedAction, len(result.Actions))
-	for i, proposal := range result.Actions {
-		proposals[i] = proposal
-		proposals[i].Arguments = append(json.RawMessage(nil), proposal.Arguments...)
-		proposals[i].EvidenceIDs = append([]domain.EvidenceID(nil), proposal.EvidenceIDs...)
-	}
-
-	evidenceSet := make(map[domain.EvidenceID]domain.Evidence, len(supplied))
-	for _, item := range supplied {
-		evidenceSet[item.ID] = item
-	}
-	validatedActions := make([]domain.ProposedAction, 0, len(proposals))
-	for _, proposal := range proposals {
-		if strings.TrimSpace(proposal.Reason) == "" || len(proposal.Reason) > maxActionReasonSize || !utf8.ValidString(proposal.Reason) || strings.ContainsRune(proposal.Reason, 0) || len(proposal.EvidenceIDs) == 0 || len(proposal.EvidenceIDs) > maxPromptEvidence {
-			return errors.New("proposed actions require a reason and at least one evidence ID")
-		}
-		definition, err := s.registry.Get(proposal.Capability)
-		if err != nil {
-			return fmt.Errorf("validate proposed capability: %w", err)
-		}
-		seenIDs := make(map[domain.EvidenceID]bool)
-		referenced := make([]domain.Evidence, 0, len(proposal.EvidenceIDs))
-		for _, evidenceID := range proposal.EvidenceIDs {
-			if _, ok := evidenceSet[evidenceID]; !ok {
-				return fmt.Errorf("proposed action references unknown evidence %q", evidenceID)
-			}
-			if seenIDs[evidenceID] {
-				return errors.New("proposed action contains duplicate evidence IDs")
-			}
-			seenIDs[evidenceID] = true
-			if definition.Effect == domain.EffectMutate && (!freshEvidence[evidenceID] || !freshObservation(evidenceSet[evidenceID], s.clock.Now())) {
-				return errors.New("mutation proposal requires fresh current-run evidence; historical or stale reference rejected")
-			}
-			referenced = append(referenced, evidenceSet[evidenceID])
-		}
-		action := domain.ProposedAction{
-			ID: domain.NewActionID(), InvestigationID: id, Capability: proposal.Capability,
-			Arguments: proposal.Arguments, Reason: proposal.Reason,
-			EvidenceIDs: append([]domain.EvidenceID(nil), proposal.EvidenceIDs...), CreatedAt: s.clock.Now(),
-		}
-		if err := action.Seal(); err != nil {
-			return fmt.Errorf("seal proposed action: %w", err)
-		}
-		if err := s.registry.ValidateAction(cloneAction(action)); err != nil {
-			return fmt.Errorf("validate proposed action: %w", err)
-		}
-		if !s.specialists.AllowsCapability(profile.Name, action.Capability) {
-			return fmt.Errorf("specialist %q is not permitted to propose capability %q", profile.Name, action.Capability)
-		}
-		for _, collector := range s.collectors {
-			if validator, ok := collector.(connectors.ProposalValidator); ok {
-				if err := validator.ValidateProposal(cloneAction(action), cloneEvidence(referenced)); err != nil {
-					return fmt.Errorf("proposal validation failed for connector %q", collector.Name())
-				}
-			}
-		}
-		validatedActions = append(validatedActions, action)
-	}
-	evaluations := make([]ActionEvaluation, 0, len(validatedActions))
-	for _, action := range validatedActions {
+	result := answer.result
+	evaluations := make([]ActionEvaluation, 0, len(answer.actions))
+	for _, action := range answer.actions {
 		evaluations = append(evaluations, ActionEvaluation{Action: action, Policy: s.policy.Evaluate(ctx, cloneAction(action))})
 	}
-	messageID := domain.NewMessageID()
 	requesterSummary := result.Diagnosis
 	if result.WorkPackage != nil {
 		requesterSummary = result.WorkPackage.RequesterSummary
@@ -545,12 +496,8 @@ func (s *Service) Run(ctx context.Context, id domain.InvestigationID) (runErr er
 			requesterSummary = "The investigation is complete. Please review the proposed next steps and any outstanding questions with an operator."
 		}
 	}
-	resultMessage := &domain.CaseMessage{
-		ID: messageID, InvestigationID: id, Source: ticket.Source,
-		ExternalID: "wardstone:" + string(messageID), Direction: domain.MessageOutbound,
-		Author: "wardstone", Body: formatResultMessage(requesterSummary, evaluations), CreatedAt: s.clock.Now(),
-	}
-	if err := s.store.CompleteInvestigation(ctx, id, result.Diagnosis, result.WorkPackage, s.model.Name(), s.model.Model(), evaluations, resultMessage, s.config.DeliverRequesterMessages, s.clock.Now()); err != nil {
+	resultMessage := s.outbound(id, ticket, formatResultMessage(requesterSummary, evaluations))
+	if err := s.store.CompleteInvestigation(ctx, id, result.Diagnosis, result.WorkPackage, s.model.Name(), s.model.Model(), evaluations, &resultMessage, s.config.DeliverRequesterMessages, s.clock.Now()); err != nil {
 		return fmt.Errorf("complete investigation: %w", err)
 	}
 	return nil
@@ -632,6 +579,9 @@ func (s *Service) PreviewRouting(ctx context.Context, ticket domain.Ticket) (dom
 	if err := ticket.Validate(); err != nil {
 		return domain.RoutingDecision{}, err
 	}
+	if definition, ok := s.config.Workflows.Match(ticket); ok {
+		return workflowRouting(definition), nil
+	}
 	decision := s.dispatcher.Dispatch(ticket)
 	if decision.Source == domain.RoutingSourceFallback {
 		if !s.intent.Enabled {
@@ -653,23 +603,6 @@ func boundedString(value string, limit int) string {
 		return value[:limit]
 	}
 	return value
-}
-
-func (s *Service) checkLimit(ctx context.Context, id domain.InvestigationID, eventType audit.EventType, limit int, name string) error {
-	timeline, err := s.store.Timeline(ctx, id)
-	if err != nil {
-		return fmt.Errorf("load %s limit: %w", name, err)
-	}
-	count := 0
-	for _, event := range timeline {
-		if event.Type == eventType {
-			count++
-		}
-	}
-	if count >= limit {
-		return fmt.Errorf("%s limit of %d reached; operator intervention is required", name, limit)
-	}
-	return nil
 }
 
 func formatResultMessage(diagnosis string, evaluations []ActionEvaluation) string {

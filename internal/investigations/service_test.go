@@ -395,7 +395,7 @@ func TestRequesterReplyRejectsNonRequesterAndBot(t *testing.T) {
 	}
 }
 
-func TestFollowUpQuestionLimitFailsInvestigation(t *testing.T) {
+func TestFollowUpQuestionLimitEscalatesToOperator(t *testing.T) {
 	t.Parallel()
 	store := memory.NewStore()
 	service := newService(t, store, nil, modelFunc(func(context.Context, agent.Request) (agent.Result, error) {
@@ -417,12 +417,19 @@ func TestFollowUpQuestionLimitFailsInvestigation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := service.Run(context.Background(), id); err == nil || !strings.Contains(err.Error(), "follow-up question limit") {
-		t.Fatalf("run error = %v, want follow-up question limit", err)
+	if err := service.Run(context.Background(), id); err != nil {
+		t.Fatal(err)
 	}
 	item, err := store.GetInvestigation(context.Background(), id)
-	if err != nil || item.Status != domain.InvestigationFailed {
+	if err != nil || item.Status != domain.InvestigationCompleted || item.ModelProvider != investigations.ReportProvider || item.WorkPackage == nil ||
+		!strings.Contains(item.WorkPackage.EscalationReason, "question limit") || len(item.WorkPackage.Unknowns) != 1 || !strings.Contains(item.WorkPackage.Unknowns[0], "What is the asset tag?") {
 		t.Fatalf("investigation = %+v, err=%v", item, err)
+	}
+	timeline, _ := store.Timeline(context.Background(), id)
+	for _, event := range timeline {
+		if event.Type == audit.DiagnosisGenerated && event.ActorType != audit.ActorSystem {
+			t.Fatalf("escalation was attributed to the model: %+v", event)
+		}
 	}
 }
 
@@ -682,7 +689,7 @@ func newService(t *testing.T, store investigations.Store, collectors []connector
 	}
 	config := investigations.Config{
 		MaxConcurrentCollectors: concurrency, CollectorTimeout: time.Minute,
-		ModelTimeout: time.Minute, PromptVersion: "test-v1", Specialists: profiles,
+		ModelTimeout: time.Minute, PromptVersion: "test-v1", Specialists: profiles, ModelRetryDelay: time.Millisecond,
 		RoutingRules: []specialists.RouteRule{{Name: "test-access", Specialist: specialists.AccessManagement, Classification: "access_management",
 			Match: specialists.RouteMatch{RequestTypes: []string{"Access request"}}}},
 	}

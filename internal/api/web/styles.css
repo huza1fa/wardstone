@@ -184,3 +184,9 @@ dialog::backdrop { background: #03070bbd; backdrop-filter: blur(3px); }
 .case-command { display: grid; gap: .55rem; padding-top: .75rem; }
 .case-command button { justify-self: start; }
 .case-command .form-error:empty { display: none; }
+.workflow-heading { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+.workflow-heading h3 { margin: 0; overflow-wrap: anywhere; }
+.workflow-steps { display: grid; gap: .8rem; margin: 1rem 0; padding: 0 0 0 1.4rem; color: var(--muted); font-size: .8rem; }
+.workflow-steps strong { color: var(--text); font-weight: 650; }
+.workflow-steps .detail-copy { margin: .25rem 0 0; }
+.status.active { color: var(--blue); background: #172c42; }.status.needs_decision { color: var(--amber); background: #302816; }.status.stopped { color: var(--red); background: #351e22; }.status.skipped { color: #99a6b2; background: #272e35; }

@@ -11,6 +11,15 @@ import (
 	"github.com/wardstone-project/wardstone/internal/domain"
 )
 
+// MaxAttempts bounds how often one job may be claimed, whether an earlier
+// attempt crashed or was released after a transient failure.
+const MaxAttempts = 3
+
+const (
+	firstRetryDelay = 30 * time.Second
+	maxRetryDelay   = 10 * time.Minute
+)
+
 var ErrNoJob = errors.New("no job available")
 var ErrLeaseLost = errors.New("job lease lost")
 
@@ -27,6 +36,21 @@ type Queue interface {
 	Renew(context.Context, Job, time.Duration) error
 	Complete(context.Context, Job) error
 	Fail(context.Context, Job, string) error
+	// Retry releases a leased job so it can be claimed again after the delay.
+	Retry(context.Context, Job, string, time.Duration) error
+}
+
+// CanRetry reports whether an attempt that failed transiently may run again.
+func (j Job) CanRetry() bool { return j.Attempt < MaxAttempts }
+
+// transientFailure is implemented by errors that another attempt may resolve.
+type transientFailure interface {
+	error
+	RetryDelay() time.Duration
+}
+
+func retryDelay(job Job, requested time.Duration) time.Duration {
+	return min(max(requested, firstRetryDelay<<(max(job.Attempt, 1)-1)), maxRetryDelay)
 }
 
 type Handler interface {
@@ -91,7 +115,14 @@ func (p *Pool) runWorker(ctx context.Context, name string) {
 		if errors.Is(err, context.Canceled) {
 			return
 		}
-		if err != nil {
+		var transient transientFailure
+		if errors.As(err, &transient) && job.CanRetry() {
+			delay := retryDelay(job, transient.RetryDelay())
+			p.logger.Warn("investigation will retry", "investigation_id", job.InvestigationID, "job_id", job.ID, "attempt", job.Attempt, "delay", delay, "error", err)
+			if retryErr := p.queue.Retry(context.WithoutCancel(ctx), job, err.Error(), delay); retryErr != nil && !errors.Is(retryErr, ErrLeaseLost) {
+				p.logger.Error("release job for retry", "job_id", job.ID, "error", retryErr)
+			}
+		} else if err != nil {
 			p.logger.Error("investigation failed", "investigation_id", job.InvestigationID, "job_id", job.ID, "error", err)
 			if failErr := p.queue.Fail(context.WithoutCancel(ctx), job, err.Error()); failErr != nil && !errors.Is(failErr, ErrLeaseLost) {
 				p.logger.Error("mark job failed", "job_id", job.ID, "error", failErr)

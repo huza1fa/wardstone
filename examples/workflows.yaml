@@ -1,0 +1,121 @@
+# Two example workflows for WARDSTONE_CONFIG_FILE. This is a complete policy
+# file. To add workflows to your own file, copy the "workflows" section, the
+# specialists it names, and the research sources it selects.
+#
+# A workflow decides what happens next. It never grants a permission: the
+# specialist allowlists and capability policy below still apply to every step.
+
+research:
+  vendors:
+    Tailscale:
+      - title: Tailscale security
+        url: https://tailscale.com/security
+      - title: Tailscale data processing addendum
+        url: https://tailscale.com/dpa
+  knowledge:
+    Patching policy:
+      - title: Patching policy
+        path: patching-policy.md
+
+capabilities:
+  research.vendor.collect:
+    mode: allow
+  research.knowledge.collect:
+    mode: allow
+  ticket.fields.collect:
+    mode: allow
+
+specialists:
+  - name: help_desk
+    instructions: >-
+      Investigate operational issues, gather missing facts, and state clearly
+      what an operator must do next.
+  - name: vendor_review
+    instructions: >-
+      Prepare bounded, evidence-backed vendor security reviews from configured
+      documents. Attribute vendor claims to the vendor, list what is missing,
+      and never infer contractual, legal, or business approval.
+    collectors:
+      - research.vendor.collect
+  - name: security_triage
+    instructions: >-
+      Triage vulnerability tickets opened by scanners or people. Use only the
+      reported ticket fields and the configured patching policy. Never supply a
+      severity, exploit status, or affected device from general knowledge.
+    collectors:
+      - ticket.fields.collect
+      - research.knowledge.collect
+
+# The first workflow whose match fits a new ticket owns it. Tickets that match
+# none keep the ordinary routing below. Match on projects, sources,
+# issue_types, request_types, components, labels, or fields.
+workflows:
+  - name: vendor-review
+    description: Security review of a new vendor, decided by an operator.
+    match:
+      request_types: [Vendor review]
+    steps:
+      - id: review
+        type: investigate
+        title: Review the vendor's documents
+        specialist: vendor_review
+      - id: decide
+        type: approval
+        title: Decide on the vendor
+        instructions: Read the report and its gaps. Continue to accept the vendor, or stop to reject it.
+      - id: agreement
+        type: task
+        title: Sign the agreement
+        assignee: Procurement
+        instructions: Complete the data processing agreement and record where it is stored.
+        due: 336h
+      - id: tell-requester
+        type: notify
+        message: The vendor review is finished and the vendor is approved for the use you described.
+
+  - name: cve-triage
+    description: Prioritize a reported vulnerability and follow it until it is patched.
+    match:
+      projects: [SEC]
+      labels: [vulnerability]
+    # Tickets with the same single CVE value join the run that is already open.
+    group_by: CVE
+    steps:
+      - id: triage
+        type: investigate
+        title: Prioritize by policy
+        specialist: security_triage
+        instructions: >-
+          Apply the patching policy to the reported fields. State the priority,
+          the deadline, the reported devices, and the exact rule you applied.
+          Escalate when a field that the rule needs is missing.
+        # Scanner tickets have nobody to answer a question.
+        no_questions: true
+        inputs:
+          Knowledge topic: Patching policy
+      - id: approve
+        type: approval
+        title: Approve the patch plan
+        instructions: Confirm the priority, the deadline, and the affected devices.
+      - id: patch
+        type: task
+        title: Deploy the patch
+        assignee: Endpoint management
+        instructions: Deploy the fixed version with your own tooling, then report the result here.
+        due: 168h
+      - id: close-out
+        type: investigate
+        title: Write the closing record
+        specialist: security_triage
+        instructions: >-
+          Summarize what was reported, what was decided, and who reported the
+          patch as complete. Wardstone has not checked the devices itself; say so.
+        no_questions: true
+        inputs:
+          Knowledge topic: Patching policy
+
+routing:
+  intent:
+    enabled: true
+    min_confidence: 0.75
+    timeout: 10s

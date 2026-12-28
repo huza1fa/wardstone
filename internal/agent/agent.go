@@ -25,6 +25,32 @@ type Request struct {
 	HandoffOptions     []IntentCandidate           `json:"handoff_options,omitempty"`
 	VendorReview       *domain.VendorReviewContext `json:"vendor_review,omitempty"`
 	ResponseConstraint string                      `json:"response_constraint,omitempty"`
+	Workflow           *WorkflowContext            `json:"workflow,omitempty"`
+}
+
+// WorkflowContext places a run inside an administrator-defined process. Only
+// Instructions are authoritative; earlier results and tickets are context.
+type WorkflowContext struct {
+	Name           string           `json:"name"`
+	Step           string           `json:"step"`
+	Instructions   string           `json:"instructions,omitempty"`
+	PreviousSteps  []WorkflowStep   `json:"previous_steps"`
+	RelatedTickets []WorkflowTicket `json:"related_tickets"`
+}
+
+type WorkflowStep struct {
+	Step     string   `json:"step"`
+	Outcome  string   `json:"outcome"`
+	Proof    string   `json:"proof"`
+	Note     string   `json:"note,omitempty"`
+	Summary  string   `json:"summary,omitempty"`
+	Findings []string `json:"findings,omitempty"`
+	Unknowns []string `json:"unknowns,omitempty"`
+}
+
+type WorkflowTicket struct {
+	ExternalID string `json:"external_id"`
+	Summary    string `json:"summary"`
 }
 
 type ActionContract struct {

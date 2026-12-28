@@ -149,6 +149,7 @@ func NewDispatcher(registry *Registry) (*Dispatcher, error) {
 // This lets an administrator make Jira request type authoritative while still
 // requiring a component or custom field for a more specific route.
 type RouteMatch struct {
+	Projects     []string            `yaml:"projects"`
 	Sources      []string            `yaml:"sources"`
 	IssueTypes   []string            `yaml:"issue_types"`
 	RequestTypes []string            `yaml:"request_types"`
@@ -167,7 +168,7 @@ func (m *RouteMatch) UnmarshalYAML(node *yaml.Node) error {
 	for i := 0; i < len(node.Content); i += 2 {
 		key, value := node.Content[i].Value, node.Content[i+1]
 		switch key {
-		case "sources", "issue_types", "request_types", "components", "labels":
+		case "projects", "sources", "issue_types", "request_types", "components", "labels":
 			if value.Kind != yaml.SequenceNode || len(value.Content) == 0 {
 				return fmt.Errorf("route selector %q must contain at least one value", key)
 			}
@@ -206,10 +207,16 @@ func (r RouteRule) Validate(registry *Registry) error {
 	if !validConfiguredText(r.Classification, 128) {
 		return errors.New("route classification is required and must be at most 128 bytes")
 	}
-	if !r.Match.hasSelector() {
+	return r.Match.Validate()
+}
+
+// Validate checks selectors independently of what a match selects, so routing
+// rules and workflows share exactly one matching contract.
+func (m RouteMatch) Validate() error {
+	if !m.hasSelector() {
 		return errors.New("route match requires at least one selector")
 	}
-	for _, values := range [][]string{r.Match.Sources, r.Match.IssueTypes, r.Match.RequestTypes, r.Match.Components, r.Match.Labels} {
+	for _, values := range m.lists() {
 		if values != nil && len(values) == 0 {
 			return errors.New("route selectors must contain at least one value")
 		}
@@ -217,11 +224,11 @@ func (r RouteRule) Validate(registry *Registry) error {
 			return err
 		}
 	}
-	if len(r.Match.Fields) > 64 {
+	if len(m.Fields) > 64 {
 		return errors.New("route exceeds 64 custom field selectors")
 	}
-	seenFields := make(map[string]struct{}, len(r.Match.Fields))
-	for field, values := range r.Match.Fields {
+	seenFields := make(map[string]struct{}, len(m.Fields))
+	for field, values := range m.Fields {
 		if !validConfiguredText(field, 128) || len(values) == 0 {
 			return errors.New("route field selectors require a name and at least one value")
 		}
@@ -254,8 +261,29 @@ func validConfiguredText(value string, maxBytes int) bool {
 }
 
 func (m RouteMatch) hasSelector() bool {
-	return len(m.Sources) > 0 || len(m.IssueTypes) > 0 || len(m.RequestTypes) > 0 || len(m.Components) > 0 || len(m.Labels) > 0 || len(m.Fields) > 0
+	for _, values := range m.lists() {
+		if len(values) > 0 {
+			return true
+		}
+	}
+	return len(m.Fields) > 0
 }
+
+func (m RouteMatch) lists() [][]string {
+	return [][]string{m.Projects, m.Sources, m.IssueTypes, m.RequestTypes, m.Components, m.Labels}
+}
+
+// Matcher evaluates one validated RouteMatch against structured ticket fields.
+type Matcher struct{ rule compiledRule }
+
+func NewMatcher(match RouteMatch) (Matcher, error) {
+	if err := match.Validate(); err != nil {
+		return Matcher{}, err
+	}
+	return Matcher{rule: compileRule(RouteRule{Match: match})}, nil
+}
+
+func (m Matcher) Matches(ticket domain.Ticket) bool { return m.rule.matches(ticket) }
 
 type Dispatcher struct {
 	registry *Registry
@@ -295,9 +323,9 @@ type compiledField struct {
 }
 
 type compiledRule struct {
-	decision                                              domain.RoutingDecision
-	sources, issueTypes, requestTypes, components, labels []string
-	fields                                                []compiledField
+	decision                                                        domain.RoutingDecision
+	projects, sources, issueTypes, requestTypes, components, labels []string
+	fields                                                          []compiledField
 }
 
 func NewDispatcherWithRules(registry *Registry, rules []RouteRule) (*Dispatcher, error) {
@@ -322,7 +350,7 @@ func NewDispatcherWithRules(registry *Registry, rules []RouteRule) (*Dispatcher,
 			return nil, fmt.Errorf("duplicate route %q", rule.Name)
 		}
 		seen[name] = struct{}{}
-		for _, alternatives := range [][]string{rule.Match.Sources, rule.Match.IssueTypes, rule.Match.RequestTypes, rule.Match.Components, rule.Match.Labels} {
+		for _, alternatives := range rule.Match.lists() {
 			if len(alternatives) > 0 {
 				selectors++
 			}
@@ -348,6 +376,7 @@ func compileRule(rule RouteRule) compiledRule {
 	name := strings.TrimSpace(rule.Name)
 	compiled := compiledRule{
 		decision: domain.RoutingDecision{Specialist: rule.Specialist, Classification: strings.TrimSpace(rule.Classification), Source: domain.RoutingSourceRule, RuleName: name, Reason: "matched structured routing rule " + name},
+		projects: compileValues(rule.Match.Projects),
 		sources:  compileValues(rule.Match.Sources), issueTypes: compileValues(rule.Match.IssueTypes),
 		requestTypes: compileValues(rule.Match.RequestTypes), components: compileValues(rule.Match.Components), labels: compileValues(rule.Match.Labels),
 		fields: make([]compiledField, 0, len(rule.Match.Fields)),
@@ -383,7 +412,7 @@ func (d *Dispatcher) Dispatch(ticket domain.Ticket) domain.RoutingDecision {
 
 func (r compiledRule) matches(ticket domain.Ticket) bool {
 	m := ticket.Metadata
-	if !matchesAny(string(ticket.Source), r.sources) || !matchesAny(m.IssueType, r.issueTypes) ||
+	if !matchesAny(m.Project, r.projects) || !matchesAny(string(ticket.Source), r.sources) || !matchesAny(m.IssueType, r.issueTypes) ||
 		!matchesAny(m.RequestType, r.requestTypes) || !matchesList(m.Components, r.components) || !matchesList(m.Labels, r.labels) {
 		return false
 	}

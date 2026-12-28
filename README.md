@@ -16,7 +16,7 @@ The console also supports direct case creation, cancellation, and fresh linked
 retry attempts. An optional synthetic connector exercises approved execution and
 independent verification without Workspace. A saved-case CLI compares model
 outputs with shared citation/scoring checks. See the [operator guide](docs/operator-guide.md)
-and [upgrade notes](docs/release-2026-10-19.md).
+and [upgrade notes](docs/release-2026-12-28.md).
 
 ## From ticket to reviewed result
 
@@ -35,6 +35,14 @@ and [upgrade notes](docs/release-2026-10-19.md).
 
 PostgreSQL stores cases, messages, reports, worker leases, and the audit trail,
 so a service restart does not erase the conversation.
+
+## Your process, step by step
+
+Define [workflows](docs/workflows.md) in YAML and map them to ticket types or Jira
+projects: investigate, wait for a decision, hand a task to a person or your own
+tool, tell the requester. Specialists work inside a step; Wardstone controls what
+comes next. The record separates what Wardstone did from what someone reported.
+[Example workflows](examples/workflows.yaml) cover vendor reviews and CVE tickets.
 
 ## Vendor research with visible evidence
 
@@ -120,10 +128,15 @@ go run ./cmd/wardstone
 ```
 
 Open `http://127.0.0.1:8080/admin/` and connect with the configured operator token.
-The runtime requires migrations 1–10; Compose applies them when creating a fresh
-database volume. Set `WARDSTONE_AI_KEY` for the OpenRouter shortcut, or configure
+The runtime requires migrations 1–13. Compose applies them when creating a fresh
+database volume; run `go run ./cmd/wardstone migrate` to upgrade an existing one.
+Set `WARDSTONE_AI_KEY` for the OpenRouter shortcut, or configure
 an explicit compatible model endpoint. Jira and Google connectors can be added
 independently.
+
+To run Wardstone in a container as well, set `WARDSTONE_RUNTIME_PASSWORD` and use
+`docker compose --profile app up -d --build`. The service then connects with a
+[restricted database role](docs/development.md#run-in-containers).
 
 See [development setup](docs/development.md) for environment configuration,
 existing-volume migrations, Jira Automation payloads, source catalogs, and test

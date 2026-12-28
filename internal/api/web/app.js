@@ -88,6 +88,7 @@
       byId("last-updated").textContent = `Updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
       loadSetup({ quiet });
       loadTestExecutions();
+      loadWorkflows({ quiet });
     } catch (error) {
       if (state.token!==sessionToken||revision!==dashboardRevision) return;
       refreshButton.disabled = false;
@@ -294,6 +295,119 @@
       if (state.token !== sessionToken || revision !== detailRevision) return;
       body.replaceChildren(emptyState("!", "Could not load investigation", error.message));
     }
+  }
+
+  let workflowRevision = 0;
+  let workflowReasons = [];
+  async function loadWorkflows({ quiet = false } = {}) {
+    const revision = ++workflowRevision, token = state.token;
+    try {
+      const payload = await api("/v1/admin/workflows");
+      if (revision !== workflowRevision || token !== state.token) return;
+      // A background refresh must not erase a decision someone is writing.
+      if (quiet && workflowReasons.some((input) => input.value.trim())) return;
+      renderWorkflows(payload);
+      byId("workflow-error").textContent = "";
+    } catch (error) {
+      if (revision !== workflowRevision || token !== state.token || error.status === 503) return;
+      byId("workflow-error").textContent = error.message;
+    }
+  }
+
+  const needsOperator = (step) => step.status === "NEEDS_DECISION" || (step.status === "ACTIVE" && step.type === "approval");
+
+  function renderWorkflows(payload) {
+    const definitions = payload.definitions || [], runs = payload.runs || [];
+    byId("workflows").hidden = byId("workflows-nav").hidden = !definitions.length && !runs.length;
+    byId("workflow-configured").textContent = definitions.length ? `Configured: ${definitions.map((item) => item.name).join(", ")}. The newest ${runs.length ? "runs are" : "runs will appear"} below, open ones first.` : "No workflow is configured now. Earlier runs remain below.";
+    const waiting = runs.filter((run) => run.status === "RUNNING" && (run.steps || []).some(needsOperator)).length;
+    byId("workflow-badge").textContent = String(waiting);
+    byId("workflow-badge").hidden = !waiting;
+    workflowReasons = [];
+    byId("workflow-list").replaceChildren(...runs.map(workflowCard));
+  }
+
+  function workflowCard(run) {
+    const ticket = run.ticket || {}, steps = run.steps || [];
+    const list = node("ol", { className: "workflow-steps" }, steps.map((step) => workflowStep(step)));
+    const heading = node("div", { className: "workflow-heading" }, [
+      node("h3", { text: `${ticket.external_id || "Case"} · ${ticket.summary || ""}` }),
+      node("span", { className: `status ${String(run.status).toLowerCase()}`, text: humanize(String(run.status).toLowerCase()) }),
+    ]);
+    const card = node("article", { className: "report-card" }, [heading, node("p", { className: "detail-note", text: `${run.workflow} · started ${formatDate(run.created_at)}` }), list]);
+    if (run.related_tickets?.length) card.append(node("p", { className: "detail-copy", text: `Also covers: ${run.related_tickets.map((item) => item.external_id).join(", ")}` }));
+    const open = node("button", { type: "button", className: "button ghost", text: "View case and audit" });
+    open.addEventListener("click", () => showInvestigation(run.latest_investigation_id));
+    card.append(open);
+    if (run.status !== "RUNNING") return card;
+    const base = `/v1/admin/workflows/runs/${encodeURIComponent(run.id)}`;
+    const current = steps.find((step) => ["ACTIVE", "NEEDS_DECISION"].includes(step.status));
+    if (current && needsOperator(current)) {
+      card.append(workflowCommand(`${base}/steps/${encodeURIComponent(current.id)}/decision`, "decision", "Reason for the decision", [["continue", "Continue"], ["stop", "Stop workflow"]]));
+    } else if (current?.type === "task") {
+      card.append(workflowCommand(`${base}/steps/${encodeURIComponent(current.id)}/complete`, "outcome", "What was done, and where it is recorded", [["done", "Mark as done"], ["failed", "Report a problem"]]));
+    }
+    card.append(node("details", { className: "case-fields" }, [node("summary", { text: "Cancel this workflow" }), workflowCommand(`${base}/cancel`, "", "Reason for cancelling", [["cancel", "Cancel workflow"]])]));
+    return card;
+  }
+
+  function workflowStep(step) {
+    const status = String(step.status || "").toLowerCase();
+    const lines = [];
+    if (step.status === "ACTIVE") {
+      if (step.type === "task") lines.push(`${step.assignee}: ${step.instructions}`, step.due_at ? `Due ${formatDate(step.due_at)}${step.overdue ? " · overdue" : ""}` : "");
+      else if (step.type === "approval") lines.push(step.instructions);
+      else if (step.investigation_status === "FAILED") lines.push("The investigation failed. Open the case to retry it; the workflow then continues.");
+      else if (step.investigation_status === "WAITING_ON_REQUESTER") lines.push("Waiting for the requester's answer.");
+      else lines.push("Wardstone is investigating.");
+    }
+    if (step.outcome) lines.push(workflowProof(step));
+    if (step.note) lines.push(step.note);
+    return node("li", {}, [
+      node("div", { className: "workflow-heading" }, [node("strong", { text: step.title || step.id }), node("span", { className: `status ${status}`, text: humanize(status) })]),
+      ...lines.filter(Boolean).map((text) => node("p", { className: "detail-copy", text })),
+    ]);
+  }
+
+  // Keep a report that work happened distinct from work Wardstone did itself.
+  function workflowProof(step) {
+    if (step.proof === "tool") return `${humanize(step.outcome)}: reported by ${step.actor}. Wardstone did not check it.`;
+    if (step.proof === "person") return `${humanize(step.outcome)}: ${step.type === "task" ? "reported" : "decided"} by ${step.actor}.${step.type === "task" ? " Wardstone did not check it." : ""}`;
+    return step.actor === "workflow" || !step.actor ? `${humanize(step.outcome)} by Wardstone.` : `${humanize(step.outcome)} by ${step.actor}.`;
+  }
+
+  function workflowCommand(path, field, prompt, choices) {
+    const form = node("form", { className: "action-detail case-command" });
+    const actor = node("input", { required: true, value: state.actor, maxLength: 256, placeholder: "Operator name", "aria-label": "Operator name" });
+    const reason = node("input", { required: true, maxLength: 1000, placeholder: prompt, "aria-label": prompt });
+    const error = node("p", { className: "form-error", role: "alert" });
+    workflowReasons.push(reason);
+    const buttons = choices.map(([value, label], index) => {
+      const button = node("button", { type: "button", className: index ? "button ghost" : "button", text: label });
+      button.addEventListener("click", () => send(value));
+      return button;
+    });
+    async function send(value) {
+      if (buttons.some((button) => button.disabled)) return;
+      const command = { actor: actor.value.trim(), reason: reason.value.trim() };
+      if (field) command[field] = value;
+      if (!command.actor || !command.reason) { error.textContent = "Operator name and reason are required."; return; }
+      command.request_id = commandKey(form, command);
+      const token = state.token;
+      buttons.forEach((button) => { button.disabled = true; }); error.textContent = "";
+      try {
+        await api(path, { method: "POST", body: JSON.stringify(command) });
+        if (state.token !== token) return;
+        state.actor = command.actor; sessionStorage.setItem("wardstone.operatorActor", command.actor);
+        await loadWorkflows();
+        loadDashboard({ quiet: true });
+      } catch (failure) { if (state.token === token) error.textContent = failure.message + " Retry unchanged input to safely check the same request."; }
+      finally { buttons.forEach((button) => { button.disabled = false; }); }
+    }
+    // Enter must not pick one of several outcomes for the operator.
+    form.addEventListener("submit", (event) => event.preventDefault());
+    form.append(actor, reason, error, node("div", { className: "dialog-actions" }, buttons));
+    return form;
   }
 
   let testExecutionRevision = 0;
@@ -839,6 +953,10 @@
     testExecutionRevision++;
     byId("test-execution").hidden = true;
     byId("test-execution-list").replaceChildren();
+    workflowRevision++;
+    workflowReasons = [];
+    byId("workflows").hidden = byId("workflows-nav").hidden = true;
+    byId("workflow-list").replaceChildren();
     activeSetupProbe = "";
     state.token = "";
     state.investigations = [];
@@ -927,6 +1045,7 @@
   }));
   document.addEventListener("visibilitychange", () => { if (!document.hidden && state.token) loadDashboard({ quiet: true }); });
 
+  byId("workflow-refresh").addEventListener("click", () => loadWorkflows());
   byId("test-execution-refresh").addEventListener("click", loadTestExecutions);
   byId("test-proposal-form").addEventListener("submit", proposeTestExecution);
   byId("test-actor").value = state.actor;

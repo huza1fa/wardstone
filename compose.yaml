@@ -8,13 +8,74 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 2s
       timeout: 3s
       retries: 20
     volumes:
       - wardstone-postgres:/var/lib/postgresql/data
       - ./migrations:/docker-entrypoint-initdb.d:ro
+
+  # "docker compose --profile app up -d --build" also runs Wardstone itself:
+  # upgrade the schema, refresh the restricted role, then start the service.
+  migrate:
+    profiles: [app]
+    build: .
+    command: [migrate]
+    environment:
+      WARDSTONE_MIGRATION_DATABASE_URL: postgres://${WARDSTONE_POSTGRES_USER}:${WARDSTONE_POSTGRES_PASSWORD}@postgres:5432/wardstone?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  runtime-role:
+    profiles: [app]
+    image: postgres:17-alpine
+    environment:
+      PGHOST: postgres
+      PGDATABASE: wardstone
+      PGUSER: ${WARDSTONE_POSTGRES_USER}
+      PGPASSWORD: ${WARDSTONE_POSTGRES_PASSWORD}
+      RUNTIME_PASSWORD: ${WARDSTONE_RUNTIME_PASSWORD:-}
+    volumes:
+      - ./scripts/runtime-role.sql:/runtime-role.sql:ro
+    entrypoint: [sh, -ec]
+    command:
+      - |
+        [ -n "$$RUNTIME_PASSWORD" ] || { echo "Set WARDSTONE_RUNTIME_PASSWORD." >&2; exit 1; }
+        psql -v ON_ERROR_STOP=1 -q -f /runtime-role.sql
+        psql -v ON_ERROR_STOP=1 -q <<'SQL'
+        \getenv password RUNTIME_PASSWORD
+        ALTER ROLE wardstone_runtime PASSWORD :'password';
+        SQL
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  wardstone:
+    profiles: [app]
+    build: .
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    env_file: .env
+    environment:
+      WARDSTONE_LISTEN_ADDRESS: 0.0.0.0:8080
+      WARDSTONE_DATABASE_URL: postgres://wardstone_runtime:${WARDSTONE_RUNTIME_PASSWORD:-}@postgres:5432/wardstone?sslmode=disable
+      # The service must not hold the owner credentials.
+      WARDSTONE_MIGRATION_DATABASE_URL: ""
+      WARDSTONE_POSTGRES_USER: ""
+      WARDSTONE_POSTGRES_PASSWORD: ""
+      WARDSTONE_RUNTIME_PASSWORD: ""
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      # Same relative path as a local run, so WARDSTONE_CONFIG_FILE is unchanged.
+      - ./examples:/app/examples:ro
+    depends_on:
+      runtime-role:
+        condition: service_completed_successfully
 
 volumes:
   wardstone-postgres:

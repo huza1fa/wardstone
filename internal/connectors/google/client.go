@@ -34,19 +34,26 @@ type Client interface {
 
 type HTTPClient struct {
 	baseURL    string
-	token      string
+	tokens     TokenSource
 	httpClient *http.Client
 }
 
 func NewHTTPClient(baseURL, token string, httpClient *http.Client) (*HTTPClient, error) {
-	if baseURL == "" || token == "" || httpClient == nil {
-		return nil, errors.New("Google base URL, access token, and HTTP client are required")
+	if token == "" {
+		return nil, errors.New("Google access token is required")
+	}
+	return NewHTTPClientWithTokens(baseURL, staticToken(token), httpClient)
+}
+
+func NewHTTPClientWithTokens(baseURL string, tokens TokenSource, httpClient *http.Client) (*HTTPClient, error) {
+	if baseURL == "" || tokens == nil || httpClient == nil {
+		return nil, errors.New("Google base URL, token source, and HTTP client are required")
 	}
 	parsed, err := connectors.ParseBaseURL("Google", baseURL)
 	if err != nil {
 		return nil, err
 	}
-	return &HTTPClient{baseURL: parsed.String(), token: token, httpClient: connectors.NoRedirectClient(httpClient)}, nil
+	return &HTTPClient{baseURL: parsed.String(), tokens: tokens, httpClient: connectors.NoRedirectClient(httpClient)}, nil
 }
 
 func (c *HTTPClient) Probe(ctx context.Context) error {
@@ -140,7 +147,12 @@ func (c *HTTPClient) get(ctx context.Context, path string, query url.Values, tar
 		if err != nil {
 			return err
 		}
-		request.Header.Set("Authorization", "Bearer "+c.token)
+		token, err := c.tokens.Token(ctx)
+		if err != nil {
+			lastErr = fmt.Errorf("get Google access token: %w", err)
+			continue
+		}
+		request.Header.Set("Authorization", "Bearer "+token)
 		response, err := c.httpClient.Do(request)
 		if err != nil {
 			lastErr = err

@@ -85,35 +85,48 @@ func (s *Store) CancelCase(ctx context.Context, id domain.InvestigationID, c cas
 		if err != nil || previous != "" {
 			return err
 		}
-		var status domain.InvestigationStatus
-		if err = tx.QueryRow(ctx, `SELECT status FROM investigations WHERE id=$1 FOR UPDATE`, id).Scan(&status); errors.Is(err, pgx.ErrNoRows) {
+		item := attempt{id: id}
+		if err = tx.QueryRow(ctx, `SELECT status,ticket_id FROM investigations WHERE id=$1 FOR UPDATE`, id).Scan(&item.status, &item.ticket); errors.Is(err, pgx.ErrNoRows) {
 			return investigations.ErrNotFound
 		} else if err != nil {
 			return err
 		}
-		if status != domain.InvestigationPending && status != domain.InvestigationRunning && status != domain.InvestigationWaiting {
+		if !activeStatus(item.status) {
 			return cases.ErrConflict
-		}
-		if _, err = tx.Exec(ctx, `UPDATE investigations SET status='CANCELLED',completed_at=$2 WHERE id=$1`, id, at); err != nil {
-			return err
-		}
-		if _, err = tx.Exec(ctx, `UPDATE jobs SET status='DEAD',last_error='operator_cancelled',completed_at=$2,lease_owner=NULL,lease_expires_at=NULL WHERE investigation_id=$1 AND status IN ('PENDING','RUNNING')`, id, at); err != nil {
-			return err
-		}
-		if _, err = tx.Exec(ctx, `UPDATE approvals SET status='EXPIRED' WHERE action_id IN(SELECT id FROM proposed_actions WHERE investigation_id=$1) AND status IN('PENDING','GRANTED')`, id); err != nil {
-			return err
-		}
-		// A claimed send may already have reached Jira. Retain its lease and outcome
-		// rather than pretending cancellation can undo it. Only unsent work stops.
-		if _, err = tx.Exec(ctx, `UPDATE message_deliveries SET status='SUPERSEDED',last_error='case_cancelled',revision=revision+1 WHERE message_id IN(SELECT id FROM case_messages WHERE investigation_id=$1) AND status='PENDING'`, id); err != nil {
-			return err
 		}
 		if err = recordCaseCommand(ctx, tx, "cancel", c, digest, id, at); err != nil {
 			return err
 		}
-		return appendEvent(ctx, tx, id, audit.EventType("investigation.cancelled"), audit.ActorOperator, c.Actor, at, map[string]any{"reason": c.Reason, "request_id": c.RequestID})
+		if err = cancelAttempt(ctx, tx, id, c, at); err != nil {
+			return err
+		}
+		return cancelOpenRun(ctx, tx, item, c, at)
 	})
 }
+
+func activeStatus(status domain.InvestigationStatus) bool {
+	return status == domain.InvestigationPending || status == domain.InvestigationRunning || status == domain.InvestigationWaiting
+}
+
+// cancelAttempt stops a locked, active attempt and everything it had pending.
+func cancelAttempt(ctx context.Context, tx pgx.Tx, id domain.InvestigationID, c cases.Command, at time.Time) error {
+	if _, err := tx.Exec(ctx, `UPDATE investigations SET status='CANCELLED',completed_at=$2 WHERE id=$1`, id, at); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE jobs SET status='DEAD',last_error='operator_cancelled',completed_at=$2,lease_owner=NULL,lease_expires_at=NULL WHERE investigation_id=$1 AND status IN ('PENDING','RUNNING')`, id, at); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE approvals SET status='EXPIRED' WHERE action_id IN(SELECT id FROM proposed_actions WHERE investigation_id=$1) AND status IN('PENDING','GRANTED')`, id); err != nil {
+		return err
+	}
+	// A claimed send may already have reached Jira. Retain its lease and outcome
+	// rather than pretending cancellation can undo it. Only unsent work stops.
+	if _, err := tx.Exec(ctx, `UPDATE message_deliveries SET status='SUPERSEDED',last_error='case_cancelled',revision=revision+1 WHERE message_id IN(SELECT id FROM case_messages WHERE investigation_id=$1) AND status='PENDING'`, id); err != nil {
+		return err
+	}
+	return appendEvent(ctx, tx, id, audit.EventType("investigation.cancelled"), audit.ActorOperator, c.Actor, at, map[string]any{"reason": c.Reason, "request_id": c.RequestID})
+}
+
 func (s *Store) RetryCase(ctx context.Context, parent domain.InvestigationID, c cases.Command, prompt string, at time.Time) (id domain.InvestigationID, created bool, err error) {
 	if err = c.Validate(); err != nil {
 		return
@@ -144,11 +157,19 @@ func (s *Store) RetryCase(ctx context.Context, parent domain.InvestigationID, c 
 		if e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM investigations WHERE parent_id=$1),(SELECT count(*) FROM investigations WHERE case_id=$2)`, parent, root).Scan(&child, &count); e != nil {
 			return e
 		}
-		if child || count >= 100 {
+		if child || count >= maxCaseAttempts {
 			return cases.ErrConflict
 		}
 		id = domain.NewInvestigationID()
-		if _, e = tx.Exec(ctx, `INSERT INTO investigations(id,ticket_id,case_id,parent_id,status,prompt_version,created_at) VALUES($1,$2,$3,$4,'PENDING',$5,$6)`, id, ticket, root, parent, prompt, at); e != nil {
+		// Outside a workflow a retry is routed again. Inside one the workflow has
+		// already chosen the specialist, and it still owns the case after its last
+		// step. A cancelled workflow starts over.
+		if _, e = tx.Exec(ctx, `INSERT INTO investigations(id,ticket_id,case_id,parent_id,status,prompt_version,created_at,specialist,routing)
+			SELECT $1,$2,$3,$4,'PENDING',$5,$6,CASE WHEN w.owned THEN p.specialist ELSE '' END,CASE WHEN w.owned THEN p.routing END
+			FROM investigations p,(SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE ticket_id=$2 AND status<>'CANCELLED') AS owned) w WHERE p.id=$4`, id, ticket, root, parent, prompt, at); e != nil {
+			return e
+		}
+		if _, e = tx.Exec(ctx, `UPDATE workflow_steps SET investigation_id=$2 WHERE investigation_id=$1 AND status='ACTIVE'`, parent, id); e != nil {
 			return e
 		}
 		if e = recordCaseCommand(ctx, tx, "retry", c, digest, id, at); e != nil {
@@ -158,7 +179,7 @@ func (s *Store) RetryCase(ctx context.Context, parent domain.InvestigationID, c 
 		if e = appendEvent(ctx, tx, parent, audit.EventType("case.retry_created"), audit.ActorOperator, c.Actor, at, data); e != nil {
 			return e
 		}
-		if e = appendEvent(ctx, tx, id, audit.EventType("case.attempt_created"), audit.ActorOperator, c.Actor, at, data); e != nil {
+		if e = appendEvent(ctx, tx, id, audit.CaseAttemptCreated, audit.ActorOperator, c.Actor, at, data); e != nil {
 			return e
 		}
 		created = true
@@ -219,7 +240,7 @@ func (s *Store) CaseAttempts(ctx context.Context, id domain.InvestigationID) ([]
 	} else if err != nil {
 		return nil, err
 	}
-	rows, err := s.pool.Query(ctx, `SELECT id,status,parent_id,created_at,completed_at FROM investigations WHERE case_id=$1 ORDER BY created_at,id LIMIT 100`, root)
+	rows, err := s.pool.Query(ctx, `SELECT id,status,parent_id,created_at,completed_at FROM investigations WHERE case_id=$1 ORDER BY created_at,id LIMIT 200`, root)
 	if err != nil {
 		return nil, err
 	}

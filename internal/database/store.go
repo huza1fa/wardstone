@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -169,6 +170,41 @@ func (s *Store) ListMessages(ctx context.Context, id domain.InvestigationID) ([]
 	return messages, nil
 }
 
+// ListPriorMessages keeps what the requester could have seen or written during
+// earlier attempts. A workflow step's unsent report is not part of that; the
+// workflow context carries it separately, limited by evidence scope.
+func (s *Store) ListPriorMessages(ctx context.Context, id domain.InvestigationID) ([]domain.CaseMessage, error) {
+	rows, err := s.pool.Query(ctx, `SELECT * FROM (
+		SELECT m.id,m.investigation_id,m.source,m.external_id,m.direction,m.author,COALESCE(d.reviewed_body,m.body),m.created_at
+		FROM investigations own JOIN investigations i ON i.case_id=own.case_id AND i.id<>own.id
+		JOIN case_messages m ON m.investigation_id=i.id LEFT JOIN message_deliveries d ON d.message_id=m.id
+		WHERE own.id=$1 AND (m.direction='INBOUND' OR d.reviewed_at IS NOT NULL
+			OR EXISTS (SELECT 1 FROM case_messages r WHERE r.investigation_id=i.id AND r.direction='INBOUND' AND r.created_at>=m.created_at
+				AND (i.completed_at IS NULL OR r.created_at<i.completed_at))
+			OR (i.status='COMPLETED' AND NOT EXISTS (SELECT 1 FROM workflow_steps w WHERE w.investigation_id=i.id)))
+		ORDER BY m.created_at DESC,m.id DESC LIMIT 64) newest ORDER BY created_at,id`, id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.CaseMessage, error) {
+		var m domain.CaseMessage
+		err := row.Scan(&m.ID, &m.InvestigationID, &m.Source, &m.ExternalID, &m.Direction, &m.Author, &m.Body, &m.CreatedAt)
+		return m, err
+	})
+}
+
+func (s *Store) RecordModelRetry(ctx context.Context, id domain.InvestigationID, reason string, at time.Time) error {
+	return s.transaction(ctx, func(tx pgx.Tx) error {
+		if err := requireLease(ctx, tx, id); err != nil {
+			return err
+		}
+		if err := requireRunning(ctx, tx, id); err != nil {
+			return err
+		}
+		return appendEvent(ctx, tx, id, audit.ModelRetried, audit.ActorSystem, "orchestrator", at, map[string]any{"reason": reason})
+	})
+}
+
 // ListEvidence filters provenance before applying the bound. Empty provenance is
 // deliberately never authorized: legacy rows have no trustworthy capability.
 func (s *Store) ListEvidence(ctx context.Context, id domain.InvestigationID, capabilities []domain.CapabilityName, limit int) ([]domain.Evidence, error) {
@@ -221,7 +257,7 @@ func (s *Store) StartInvestigation(ctx context.Context, id domain.InvestigationI
 		}
 		var promptVersion string
 		var specialist domain.SpecialistName
-		err := tx.QueryRow(ctx, `UPDATE investigations SET status = 'RUNNING', started_at = COALESCE(started_at, $2)
+		err := tx.QueryRow(ctx, `UPDATE investigations SET status = 'RUNNING', reply_pending = false, started_at = COALESCE(started_at, $2)
 			WHERE id = $1 AND status IN ('PENDING', 'RUNNING') RETURNING prompt_version, specialist`, id, at).Scan(&promptVersion, &specialist)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return investigations.ErrInvalidTransition
@@ -308,6 +344,9 @@ func (s *Store) CompleteInvestigation(ctx context.Context, id domain.Investigati
 		if err := requireLease(ctx, tx, id); err != nil {
 			return err
 		}
+		if err := rejectStaleResult(ctx, tx, id); err != nil {
+			return err
+		}
 		command, err := tx.Exec(ctx, `UPDATE investigations SET diagnosis = $2, model_provider = $3,
 			model = $4, status = 'COMPLETED', completed_at = $5, work_package = $6
 			WHERE id = $1 AND status = 'RUNNING'`, id, diagnosis, provider, model, at, encodedReport)
@@ -322,7 +361,7 @@ func (s *Store) CompleteInvestigation(ctx context.Context, id domain.Investigati
 				return err
 			}
 		}
-		if err := appendEvent(ctx, tx, id, audit.DiagnosisGenerated, audit.ActorModel, string(provider), at, map[string]any{"model": model}); err != nil {
+		if err := appendEvent(ctx, tx, id, audit.DiagnosisGenerated, investigations.ReportActor(provider), string(provider), at, map[string]any{"model": model}); err != nil {
 			return err
 		}
 		for _, evaluation := range evaluations {
@@ -366,7 +405,10 @@ func (s *Store) CompleteInvestigation(ctx context.Context, id domain.Investigati
 				return err
 			}
 		}
-		return appendEvent(ctx, tx, id, audit.InvestigationCompleted, audit.ActorSystem, "orchestrator", at, map[string]any{"actions_proposed": len(evaluations)})
+		if err := appendEvent(ctx, tx, id, audit.InvestigationCompleted, audit.ActorSystem, "orchestrator", at, map[string]any{"actions_proposed": len(evaluations)}); err != nil {
+			return err
+		}
+		return completeWorkflowStep(ctx, tx, id, report, at)
 	})
 }
 
@@ -410,6 +452,9 @@ func (s *Store) WaitForRequester(ctx context.Context, id domain.InvestigationID,
 		if err := requireRunning(ctx, tx, id); err != nil {
 			return err
 		}
+		if err := rejectStaleResult(ctx, tx, id); err != nil {
+			return err
+		}
 		if err := insertOutboundMessage(ctx, tx, id, message, deliver, at); err != nil {
 			return err
 		}
@@ -449,70 +494,105 @@ func insertOutboundMessage(ctx context.Context, tx pgx.Tx, investigationID domai
 	return nil
 }
 
-func (s *Store) ReceiveRequesterReply(ctx context.Context, source domain.ConnectorName, ticketExternalID string, message domain.CaseMessage, at time.Time) (domain.InvestigationID, bool, error) {
-	tx, err := s.pool.Begin(ctx)
+// rejectStaleResult runs under the case lock that also serializes replies.
+func rejectStaleResult(ctx context.Context, tx pgx.Tx, id domain.InvestigationID) error {
+	var pending bool
+	if err := tx.QueryRow(ctx, `SELECT reply_pending FROM investigations WHERE id=$1 FOR UPDATE`, id).Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		return investigations.ErrReplyArrived
+	}
+	return nil
+}
+
+// ReceiveRequesterReply stores every reply from the requester, whatever the
+// case is doing. A waiting case resumes, a running one repeats with the new
+// message, a finished one gets a linked follow-up, and a failed or cancelled
+// one keeps the reply for the operator's retry.
+func (s *Store) ReceiveRequesterReply(ctx context.Context, source domain.ConnectorName, ticketExternalID string, message domain.CaseMessage, at time.Time) (id domain.InvestigationID, created bool, err error) {
+	err = s.transaction(ctx, func(tx pgx.Tx) error {
+		var ticket domain.TicketID
+		var reporter string
+		err := tx.QueryRow(ctx, `SELECT id,reporter_email FROM tickets WHERE source=$1 AND external_id=$2`, source, ticketExternalID).Scan(&ticket, &reporter)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return investigations.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		current, err := lockNewestAttempt(ctx, tx, ticket)
+		if err != nil {
+			return err
+		}
+		err = tx.QueryRow(ctx, `SELECT investigation_id FROM case_messages WHERE source=$1 AND external_id=$2`, source, message.ExternalID).Scan(&id)
+		if err == nil || !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if !strings.EqualFold(message.Author, reporter) {
+			return investigations.ErrUnauthorizedReply
+		}
+		// Collectors compare this address exactly, so keep the ticket's spelling.
+		message.Author = reporter
+		id, created = current.id, true
+		followUp := false
+		if current.status == domain.InvestigationCompleted {
+			// An open workflow decides what runs next. The reply waits in the case
+			// and reaches the next investigate step.
+			run, err := lockOpenRun(ctx, tx, ticket)
+			if err != nil {
+				return err
+			}
+			followUp = run == nil
+		}
+		if followUp {
+			var count int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM investigations WHERE case_id=$1`, current.root).Scan(&count); err != nil {
+				return err
+			}
+			if count >= maxCaseAttempts {
+				return investigations.ErrReplyLimit
+			}
+			if id, err = createAttempt(ctx, tx, current, current.specialist, current.routing, at); err != nil {
+				return err
+			}
+			data := map[string]any{"parent_id": current.id, "investigation_id": id, "case_id": current.root}
+			if err := appendEvent(ctx, tx, current.id, audit.CaseFollowUpCreated, audit.ActorConnector, string(source), at, data); err != nil {
+				return err
+			}
+			if err := appendEvent(ctx, tx, id, audit.CaseAttemptCreated, audit.ActorConnector, string(source), at, data); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO case_messages
+			(id, investigation_id, source, external_id, direction, author, body, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+			message.ID, id, message.Source, message.ExternalID, message.Direction,
+			message.Author, message.Body, message.CreatedAt); err != nil {
+			return fmt.Errorf("insert requester reply: %w", err)
+		}
+		if err := appendEvent(ctx, tx, id, audit.RequesterReplyReceived, audit.ActorConnector, string(source), at, map[string]any{"message_id": message.ID}); err != nil {
+			return err
+		}
+		switch current.status {
+		case domain.InvestigationRunning:
+			_, err := tx.Exec(ctx, `UPDATE investigations SET reply_pending=true WHERE id=$1`, id)
+			return err
+		case domain.InvestigationWaiting:
+			if _, err := tx.Exec(ctx, `UPDATE investigations SET status='PENDING' WHERE id=$1`, id); err != nil {
+				return err
+			}
+			if err := appendEvent(ctx, tx, id, audit.InvestigationResumed, audit.ActorSystem, "orchestrator", at, map[string]any{"message_id": message.ID}); err != nil {
+				return err
+			}
+			return enqueueCase(ctx, tx, id, "resume:"+string(id)+":"+message.ExternalID, at)
+		}
+		return nil
+	})
 	if err != nil {
 		return "", false, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	var id domain.InvestigationID
-	var status domain.InvestigationStatus
-	var reporterEmail string
-	err = tx.QueryRow(ctx, `SELECT i.id, i.status, t.reporter_email FROM investigations i
-		JOIN tickets t ON t.id = i.ticket_id WHERE t.source = $1 AND t.external_id = $2 ORDER BY i.created_at DESC,i.id DESC LIMIT 1 FOR UPDATE OF i`, source, ticketExternalID).Scan(&id, &status, &reporterEmail)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", false, investigations.ErrNotFound
-	}
-	if err != nil {
-		return "", false, err
-	}
-	var existing domain.InvestigationID
-	err = tx.QueryRow(ctx, `SELECT investigation_id FROM case_messages WHERE source = $1 AND external_id = $2`, source, message.ExternalID).Scan(&existing)
-	if err == nil {
-		return existing, false, tx.Commit(ctx)
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return "", false, err
-	}
-	if status != domain.InvestigationWaiting {
-		return "", false, investigations.ErrNotAwaitingReply
-	}
-	if message.Author != reporterEmail {
-		return "", false, investigations.ErrUnauthorizedReply
-	}
-	message.InvestigationID = id
-	_, err = tx.Exec(ctx, `INSERT INTO case_messages
-		(id, investigation_id, source, external_id, direction, author, body, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-		message.ID, message.InvestigationID, message.Source, message.ExternalID, message.Direction,
-		message.Author, message.Body, message.CreatedAt)
-	if err != nil {
-		return "", false, fmt.Errorf("insert requester reply: %w", err)
-	}
-	command, err := tx.Exec(ctx, `UPDATE investigations SET status = 'PENDING' WHERE id = $1 AND status = 'WAITING_ON_REQUESTER'`, id)
-	if err != nil {
-		return "", false, err
-	}
-	if command.RowsAffected() != 1 {
-		return "", false, investigations.ErrInvalidTransition
-	}
-	if err := appendEvent(ctx, tx, id, audit.RequesterReplyReceived, audit.ActorConnector, string(source), at, map[string]any{"message_id": message.ID}); err != nil {
-		return "", false, err
-	}
-	if err := appendEvent(ctx, tx, id, audit.InvestigationResumed, audit.ActorSystem, "orchestrator", at, map[string]any{"message_id": message.ID}); err != nil {
-		return "", false, err
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO jobs
-		(id, kind, investigation_id, dedupe_key, status, available_at, created_at)
-		VALUES ($1, 'investigate', $2, $3, 'PENDING', $4, $4)`,
-		domain.NewJobID(), id, "resume:"+string(id)+":"+message.ExternalID, at)
-	if err != nil {
-		return "", false, fmt.Errorf("enqueue resumed investigation: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return "", false, err
-	}
-	return id, true, nil
+	return id, created, nil
 }
 
 func (s *Store) FailInvestigation(ctx context.Context, id domain.InvestigationID, failure string, at time.Time) error {
@@ -640,6 +720,27 @@ func (s *Store) Fail(ctx context.Context, job worker.Job, failure string) error 
 		return worker.ErrLeaseLost
 	}
 	return nil
+}
+
+// Retry releases a job after a transient failure. The claim that failed still
+// counts, so the shared attempt limit bounds retries and crashes together.
+func (s *Store) Retry(ctx context.Context, job worker.Job, failure string, delay time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return s.transaction(ctx, func(tx pgx.Tx) error {
+		if err := requireLease(worker.WithLease(ctx, job), tx, job.InvestigationID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE jobs SET status='PENDING',available_at=clock_timestamp()+$2::interval,last_error=$3,
+			lease_owner=NULL,lease_expires_at=NULL WHERE id=$1`, job.ID, delay.String(), failure); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE investigations SET status='PENDING' WHERE id=$1 AND status='RUNNING'`, job.InvestigationID); err != nil {
+			return err
+		}
+		return appendEvent(ctx, tx, job.InvestigationID, audit.InvestigationRetryScheduled, audit.ActorSystem, "worker", time.Now().UTC(),
+			map[string]any{"attempt": job.Attempt, "delay_seconds": int(delay.Seconds()), "error": failure})
+	})
 }
 
 func requireLease(ctx context.Context, tx pgx.Tx, investigationID domain.InvestigationID) error {

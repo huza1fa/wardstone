@@ -102,6 +102,7 @@ type Ticket struct {
 // separate from the free-text ticket body so deterministic routing can prefer
 // administrator-configured Jira fields before consulting a model.
 type TicketMetadata struct {
+	Project     string              `json:"project,omitempty"`
 	IssueType   string              `json:"issue_type,omitempty"`
 	RequestType string              `json:"request_type,omitempty"`
 	Components  []string            `json:"components,omitempty"`
@@ -147,6 +148,9 @@ func (t Ticket) Validate() error {
 func (m TicketMetadata) Validate() error {
 	if len(m.IssueType) > 256 || len(m.RequestType) > 256 || len(m.Components) > 64 || len(m.Labels) > 64 || len(m.Fields) > 64 {
 		return errors.New("ticket metadata exceeds routing field limits")
+	}
+	if err := validateText("project", m.Project, 128, false); err != nil {
+		return err
 	}
 	if err := validateText("issue type", m.IssueType, 256, false); err != nil {
 		return err
